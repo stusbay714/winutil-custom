@@ -1,23 +1,296 @@
+function Get-WinUtilISOConstants {
+    <#
+    .SYNOPSIS
+        Returns runspace-safe immutable constants for Win11 Creator USB creation.
+    #>
+    return [ordered]@{
+        UefiNtfsImageSize     = [int]1048576
+        UefiNtfsImageSha256   = "72683fa1250eeea772d3399277b434d4e55ba8dd0dc926e52d817e701fc2eb9e"
+        UsbRobocopyThreads    = [int]8
+        GptBasicDataGuid      = "{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}"
+        GptPreWriteAttributes = "0xC000000000000000"
+        GptLockedAttributes   = "0xD000000000000000"
+    }
+}
+
+function Get-WinUtilByteArraySha256 {
+    param([Parameter(Mandatory)][byte[]]$Bytes)
+
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        return ([BitConverter]::ToString($sha.ComputeHash($Bytes))).Replace("-", "").ToLowerInvariant()
+    } finally {
+        $sha.Dispose()
+    }
+}
+
+function Get-WinUtilUefiNtfsImageBytes {
+    <#
+    .SYNOPSIS
+        Loads the pinned 1 MiB Rufus UEFI:NTFS image bytes and verifies exact length and SHA-256.
+    #>
+    $constants = Get-WinUtilISOConstants
+    $bytes = $null
+    $embeddedBase64 = Get-Variable -Name WinUtilUefiNtfsImgBase64 -ValueOnly -ErrorAction SilentlyContinue
+    $syncVar = Get-Variable -Name sync -ValueOnly -ErrorAction SilentlyContinue
+
+    if ($embeddedBase64) {
+        $bytes = [Convert]::FromBase64String([string]$embeddedBase64)
+    } elseif ($syncVar -and $syncVar.configs -and $syncVar.configs["uefiNtfsImgBase64"]) {
+        $bytes = [Convert]::FromBase64String([string]$syncVar.configs["uefiNtfsImgBase64"])
+    } else {
+        $candidatePaths = @()
+        if ($PSScriptRoot) {
+            $candidatePaths += (Join-Path $PSScriptRoot "..\..\res\uefi-ntfs.img")
+        }
+        $candidatePaths += (Join-Path (Get-Location).Path "res\uefi-ntfs.img")
+        foreach ($path in $candidatePaths) {
+            if ($path -and (Test-Path -LiteralPath $path)) {
+                $bytes = [IO.File]::ReadAllBytes($path)
+                break
+            }
+        }
+    }
+
+    if (-not $bytes) {
+        throw "Pinned UEFI:NTFS image asset (res\uefi-ntfs.img / embedded Base64) was not found."
+    }
+    if ($bytes.Length -ne $constants.UefiNtfsImageSize) {
+        throw "UEFI:NTFS image size mismatch: expected $($constants.UefiNtfsImageSize) bytes, got $($bytes.Length)."
+    }
+
+    $hash = Get-WinUtilByteArraySha256 -Bytes $bytes
+    if ($hash -ne $constants.UefiNtfsImageSha256) {
+        throw "UEFI:NTFS image SHA-256 mismatch: expected $($constants.UefiNtfsImageSha256), got $hash."
+    }
+
+    return $bytes
+}
+
+function Initialize-WinUtilRawDiskIOType {
+    if ("WinUtil.RawDiskIO" -as [type]) { return }
+
+    Add-Type -TypeDefinition @"
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+
+namespace WinUtil
+{
+    public static class RawDiskIO
+    {
+        private const uint GENERIC_READ = 0x80000000;
+        private const uint GENERIC_WRITE = 0x40000000;
+        private const uint FILE_SHARE_READ = 0x00000001;
+        private const uint FILE_SHARE_WRITE = 0x00000002;
+        private const uint OPEN_EXISTING = 3;
+        private const uint FILE_FLAG_NO_BUFFERING = 0x20000000;
+        private const uint FILE_FLAG_WRITE_THROUGH = 0x80000000;
+        private const int FILE_BEGIN = 0;
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern SafeFileHandle CreateFileW(
+            string lpFileName,
+            uint dwDesiredAccess,
+            uint dwShareMode,
+            IntPtr lpSecurityAttributes,
+            uint dwCreationDisposition,
+            uint dwFlagsAndAttributes,
+            IntPtr hTemplateFile);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool SetFilePointerEx(
+            SafeFileHandle hFile,
+            long liDistanceToMove,
+            out long lpNewFilePointer,
+            int dwMoveMethod);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool WriteFile(
+            SafeFileHandle hFile,
+            byte[] lpBuffer,
+            uint nNumberOfBytesToWrite,
+            out uint lpNumberOfBytesWritten,
+            IntPtr lpOverlapped);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool ReadFile(
+            SafeFileHandle hFile,
+            byte[] lpBuffer,
+            uint nNumberOfBytesToRead,
+            out uint lpNumberOfBytesRead,
+            IntPtr lpOverlapped);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool FlushFileBuffers(SafeFileHandle hFile);
+
+        public static void WriteSectorAligned(int diskNumber, long byteOffset, byte[] data)
+        {
+            if (byteOffset < 0 || (byteOffset % 512) != 0)
+                throw new ArgumentException("byteOffset must be non-negative and 512-byte aligned.");
+            if (data == null || data.Length == 0 || (data.Length % 512) != 0)
+                throw new ArgumentException("data length must be non-empty and 512-byte aligned.");
+
+            string path = @"\\.\PhysicalDrive" + diskNumber;
+            using (SafeFileHandle handle = CreateFileW(
+                path,
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                IntPtr.Zero,
+                OPEN_EXISTING,
+                FILE_FLAG_WRITE_THROUGH,
+                IntPtr.Zero))
+            {
+                if (handle.IsInvalid)
+                    throw new Win32Exception(Marshal.GetLastWin32Error(), "Failed to open " + path + " for raw write.");
+
+                long newPos;
+                if (!SetFilePointerEx(handle, byteOffset, out newPos, FILE_BEGIN))
+                    throw new Win32Exception(Marshal.GetLastWin32Error(), "Failed to seek on " + path + ".");
+
+                uint written;
+                if (!WriteFile(handle, data, (uint)data.Length, out written, IntPtr.Zero) || written != (uint)data.Length)
+                    throw new Win32Exception(Marshal.GetLastWin32Error(), "Raw write failed on " + path + " (wrote " + written + "/" + data.Length + " bytes).");
+
+                if (!FlushFileBuffers(handle))
+                    throw new Win32Exception(Marshal.GetLastWin32Error(), "FlushFileBuffers failed on " + path + ".");
+            }
+        }
+
+        public static byte[] ReadSectorAligned(int diskNumber, long byteOffset, int length)
+        {
+            if (byteOffset < 0 || (byteOffset % 512) != 0)
+                throw new ArgumentException("byteOffset must be non-negative and 512-byte aligned.");
+            if (length <= 0 || (length % 512) != 0)
+                throw new ArgumentException("length must be positive and 512-byte aligned.");
+
+            string path = @"\\.\PhysicalDrive" + diskNumber;
+            using (SafeFileHandle handle = CreateFileW(
+                path,
+                GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                IntPtr.Zero,
+                OPEN_EXISTING,
+                FILE_FLAG_NO_BUFFERING,
+                IntPtr.Zero))
+            {
+                if (handle.IsInvalid)
+                    throw new Win32Exception(Marshal.GetLastWin32Error(), "Failed to open " + path + " for raw read.");
+
+                long newPos;
+                if (!SetFilePointerEx(handle, byteOffset, out newPos, FILE_BEGIN))
+                    throw new Win32Exception(Marshal.GetLastWin32Error(), "Failed to seek on " + path + ".");
+
+                byte[] buffer = new byte[length];
+                uint read;
+                if (!ReadFile(handle, buffer, (uint)length, out read, IntPtr.Zero) || read != (uint)length)
+                    throw new Win32Exception(Marshal.GetLastWin32Error(), "Raw read failed on " + path + " (read " + read + "/" + length + " bytes).");
+
+                return buffer;
+            }
+        }
+    }
+}
+"@
+}
+
+function Get-WinUtilEligibleUSBDisks {
+    <#
+    .SYNOPSIS
+        Returns only removable USB disks containing no OS, System, Boot, or Pagefile partitions.
+    #>
+    $systemDriveLetter = if ($env:SystemDrive) { $env:SystemDrive.TrimEnd(':') } else { 'C' }
+    $usbDisks = @(Get-Disk | Where-Object { $_.BusType -eq "USB" -and -not $_.IsBoot -and -not $_.IsSystem -and -not $_.IsOffline } | Sort-Object Number)
+    $eligible = [System.Collections.Generic.List[object]]::new()
+
+    foreach ($disk in $usbDisks) {
+        $partitions = @(Get-Partition -DiskNumber $disk.Number -ErrorAction SilentlyContinue)
+        $hasProtected = $false
+        foreach ($p in $partitions) {
+            if ($p.IsBoot -or $p.IsSystem -or $p.IsPagefile -or ($p.DriveLetter -and [string]$p.DriveLetter -eq $systemDriveLetter)) {
+                $hasProtected = $true
+                break
+            }
+        }
+        if (-not $hasProtected) {
+            $eligible.Add($disk)
+        }
+    }
+
+    return @($eligible)
+}
+
+function Get-WinUtilDiskFingerprint {
+    param([Parameter(Mandatory)][int]$DiskNumber)
+
+    $disk = Get-Disk -Number $DiskNumber -ErrorAction Stop
+    $parts = @(Get-Partition -DiskNumber $DiskNumber -ErrorAction SilentlyContinue | Sort-Object PartitionNumber | ForEach-Object {
+        "$($_.PartitionNumber)|$($_.Offset)|$($_.Size)|$($_.GptType)|$($_.Type)|$($_.DriveLetter)"
+    })
+    $layoutRaw = $parts -join ";"
+    $layoutBytes = [System.Text.Encoding]::UTF8.GetBytes($layoutRaw)
+    $layoutHash = Get-WinUtilByteArraySha256 -Bytes $layoutBytes
+
+    return [pscustomobject]@{
+        DiskNumber          = [int]$disk.Number
+        UniqueId            = [string]$disk.UniqueId
+        SerialNumber        = ([string]$disk.SerialNumber).Trim()
+        Model               = ([string]$disk.FriendlyName).Trim()
+        Size                = [int64]$disk.Size
+        BusType             = [string]$disk.BusType
+        IsBoot              = [bool]$disk.IsBoot
+        IsSystem            = [bool]$disk.IsSystem
+        PartitionLayoutHash = $layoutHash
+    }
+}
+
+function Test-WinUtilDiskFingerprintMatch {
+    param(
+        [Parameter(Mandatory)][pscustomobject]$Before,
+        [Parameter(Mandatory)][pscustomobject]$After
+    )
+
+    $mismatches = [System.Collections.Generic.List[string]]::new()
+    foreach ($field in @("DiskNumber", "UniqueId", "SerialNumber", "Model", "Size", "BusType", "IsBoot", "IsSystem", "PartitionLayoutHash")) {
+        if ([string]$Before.$field -ne [string]$After.$field) {
+            $mismatches.Add("$field changed ('$($Before.$field)' -> '$($After.$field)')")
+        }
+    }
+    return [pscustomobject]@{
+        IsMatch    = ($mismatches.Count -eq 0)
+        Mismatches = @($mismatches)
+    }
+}
+
 function Invoke-WinUtilISORefreshUSBDrives {
-    $combo    = $sync["WPFWin11ISOUSBDriveComboBox"]
-    $removable = @(Get-Disk | Where-Object { $_.BusType -eq "USB" } | Sort-Object Number)
+    $combo     = $sync["WPFWin11ISOUSBDriveComboBox"]
+    $removable = @(Get-WinUtilEligibleUSBDisks)
 
     $combo.Items.Clear()
 
     if ($removable.Count -eq 0) {
-        $combo.Items.Add("No USB drives detected.")
+        [void]$combo.Items.Add("No eligible USB drives detected.")
         $combo.SelectedIndex = 0
         $sync["Win11ISOUSBDisks"] = @()
-        Write-WinUtilISOLog "No USB drives detected."
+        Write-WinUtilISOLog "No eligible USB drives detected."
         return
+    }
+
+    if ($removable.Count -ge 2) {
+        [void]$combo.Items.Add("Select a USB drive...")
     }
 
     foreach ($disk in $removable) {
         $sizeGB = [math]::Round($disk.Size / 1GB, 1)
-        $combo.Items.Add("Disk $($disk.Number): $($disk.FriendlyName)  [$sizeGB GB] - $($disk.PartitionStyle)")
+        $serial = ([string]$disk.SerialNumber).Trim()
+        $serialLabel = if ($serial) { " | S/N: $serial" } else { "" }
+        [void]$combo.Items.Add("Disk $($disk.Number): $($disk.FriendlyName)  [$sizeGB GB] - $($disk.PartitionStyle)$serialLabel")
     }
+
+    # For 2+ disks, index 0 is the placeholder prompt so a disk is NEVER auto-selected.
     $combo.SelectedIndex = 0
-    Write-WinUtilISOLog "Found $($removable.Count) USB drive(s)."
+    Write-WinUtilISOLog "Found $($removable.Count) eligible USB drive(s)."
     $sync["Win11ISOUSBDisks"] = $removable
 }
 
@@ -36,82 +309,166 @@ function Get-WinUtilFreeDriveLetter {
 
 function Invoke-WinUtilISOWriteUSB {
     $contentsDir = $sync["Win11ISOContentsDir"]
-    $usbDisks    = $sync["Win11ISOUSBDisks"]
+    $workDir     = $sync["Win11ISOWorkDir"]
+    $usbDisks    = @($sync["Win11ISOUSBDisks"])
 
-    if (-not $contentsDir -or -not (Test-Path $contentsDir)) {
-        Show-WinUtilMessage -Message "No modified ISO content found. Please run the modification step first." -Title "Not Ready" -Button "OK" -Icon "Warning" | Out-Null
+    if (-not $contentsDir -or -not (Test-Path -LiteralPath $contentsDir)) {
+        Show-WinUtilMessage -Message "No modified ISO content or overlay found. Please run Step 2 first." -Title "Not Ready" -Button "OK" -Icon "Warning" | Out-Null
         return
     }
 
-    $installEsd = Join-Path $contentsDir "sources\install.esd"
-    if (Test-Path $installEsd) {
-        $esdSizeBytes = (Get-Item $installEsd).Length
-        if ($esdSizeBytes -ge 4GB) {
-            $esdSizeMB = [math]::Ceiling($esdSizeBytes / 1MB)
-            Show-WinUtilMessage -Message "This ISO uses an install.esd file that is $esdSizeMB MB. WinUtil's FAT32 USB format cannot store files larger than 4 GB.`n`nExport an ISO instead or use media with install.wim." -Title "USB Creation Not Supported" -Button "OK" -Icon "Warning" | Out-Null
-            return
-        }
+    $combo = $sync["WPFWin11ISOUSBDriveComboBox"]
+    $selectedItemText = [string]$combo.SelectedItem
+
+    if ($usbDisks.Count -eq 0) {
+        Show-WinUtilMessage -Message "No eligible USB drives detected. Connect a removable USB drive and click Refresh." -Title "No Drive Available" -Button "OK" -Icon "Warning" | Out-Null
+        return
     }
 
-    $combo = $sync["WPFWin11ISOUSBDriveComboBox"]
-    $selectedIndex = $combo.SelectedIndex
-    $selectedItemText = [string]$combo.SelectedItem
-    $usbDisks = @($usbDisks)
-
     $targetDisk = $null
-    if ($selectedIndex -ge 0 -and $selectedIndex -lt $usbDisks.Count) {
-        $targetDisk = $usbDisks[$selectedIndex]
-    } elseif ($selectedItemText -match 'Disk\s+(\d+):') {
-        $selectedDiskNum = [int]$matches[1]
+    if ($selectedItemText -match 'Disk\s+(\d+):') {
+        $selectedDiskNum = [int]$Matches[1]
         $targetDisk = $usbDisks | Where-Object { $_.Number -eq $selectedDiskNum } | Select-Object -First 1
     }
 
     if (-not $targetDisk) {
-        Show-WinUtilMessage -Message "Please select a USB drive from the dropdown." -Title "No Drive Selected" -Button "OK" -Icon "Warning" | Out-Null
+        Show-WinUtilMessage -Message "Please explicitly select a target USB drive from the dropdown." -Title "No Drive Selected" -Button "OK" -Icon "Warning" | Out-Null
         return
     }
 
-    $diskNum = $targetDisk.Number
-    $sizeGB  = [math]::Round($targetDisk.Size / 1GB, 1)
+    $diskNum = [int]$targetDisk.Number
 
-    $confirm = Show-WinUtilMessage -Message "ALL data on Disk $diskNum ($($targetDisk.FriendlyName), $sizeGB GB) will be PERMANENTLY ERASED.`n`nAre you sure you want to continue?" -Title "Confirm USB Erase" -Button "YesNo" -Icon "Warning"
+    # Capture pre-wipe fingerprint BEFORE confirmation dialog
+    try {
+        $preFingerprint = Get-WinUtilDiskFingerprint -DiskNumber $diskNum
+    } catch {
+        Show-WinUtilMessage -Message "Could not inspect target Disk $diskNum`:`n`n$_" -Title "Disk Inspection Failed" -Button "OK" -Icon "Error" | Out-Null
+        return
+    }
+
+    if ($preFingerprint.BusType -ne "USB" -or $preFingerprint.IsBoot -or $preFingerprint.IsSystem) {
+        Show-WinUtilMessage -Message "Refusing to erase Disk $diskNum because it is not an eligible removable USB data disk." -Title "Blocked Disk" -Button "OK" -Icon "Error" | Out-Null
+        return
+    }
+
+    $sizeGB = [math]::Round($preFingerprint.Size / 1GB, 2)
+    $serialDisplay = if ($preFingerprint.SerialNumber) { $preFingerprint.SerialNumber } else { "(unavailable)" }
+
+    $confirmMsg = @(
+        "ALL data on the following USB drive will be PERMANENTLY ERASED:"
+        ""
+        "  Disk Number : Disk $($preFingerprint.DiskNumber)"
+        "  Model       : $($preFingerprint.Model)"
+        "  Capacity    : $sizeGB GB ($($preFingerprint.Size) bytes)"
+        "  Serial      : $serialDisplay"
+        ""
+        "Are you sure you want to continue?"
+    ) -join "`n"
+
+    $confirm = Show-WinUtilMessage -Message $confirmMsg -Title "Confirm USB Erase" -Button "YesNo" -Icon "Warning"
     if ($confirm -ne "Yes") {
         Write-WinUtilISOLog "USB write cancelled by user."
         return
     }
 
+    # Immediate TOCTOU check right after confirmation
+    try {
+        $postConfirmFingerprint = Get-WinUtilDiskFingerprint -DiskNumber $diskNum
+    } catch {
+        Show-WinUtilMessage -Message "Target disk changed or disappeared after confirmation. Aborting safely without modifying any disk." -Title "Disk Changed" -Button "OK" -Icon "Error" | Out-Null
+        return
+    }
+    $postConfirmCheck = Test-WinUtilDiskFingerprintMatch -Before $preFingerprint -After $postConfirmFingerprint
+    if (-not $postConfirmCheck.IsMatch) {
+        $reason = $postConfirmCheck.Mismatches -join "; "
+        Write-WinUtilISOLog -Level "ERROR" -Message "Target disk changed after confirmation: $reason"
+        Show-WinUtilMessage -Message "Target disk changed after confirmation. Aborting safely without wiping any disk.`n`nDetails: $reason" -Title "Disk Changed" -Button "OK" -Icon "Error" | Out-Null
+        return
+    }
+
     Start-WinUtilJob -Name "USB write" -Description "Writing USB drive" -Parameters @{
-        DiskNumber  = $diskNum
-        ContentsDir = $contentsDir
+        DiskNumber     = $diskNum
+        ContentsDir    = $contentsDir
+        WorkDir        = $workDir
+        PreFingerprint = $preFingerprint
     } -ScriptBlock {
-        param($DiskNumber, $contentsDir)
+        param($DiskNumber, $contentsDir, $WorkDir, $PreFingerprint)
 
         Invoke-WPFUIThread -ScriptBlock { $sync["WPFWin11ISOWriteUSBButton"].IsEnabled = $false }
         Set-WinUtilISOStep -Step "Working" -Label "Writing the USB drive"
 
-        try {
-            Write-WinUtilISOLog "Starting USB write to Disk $DiskNumber..."
-            Step-WinUtilJob -Status "Formatting USB drive..." -Percent 10
+        $constants = Get-WinUtilISOConstants
+        $stage = "Init"
+        $diskWiped = $false
+        $tempFiles = [System.Collections.Generic.List[string]]::new()
 
-            # Phase 1: Clean disk via diskpart (retry once if the drive is not yet ready)
+        try {
+            # Late-partitioning prerequisite checks BEFORE touching the disk
+            $stage = "UEFI_NTFS_Asset_Validated"
+            Write-WinUtilISOLog "Validating pinned UEFI:NTFS bootloader image..."
+            $uefiNtfsBytes = Get-WinUtilUefiNtfsImageBytes
+            Write-WinUtilISOLog "UEFI:NTFS image verified ($($uefiNtfsBytes.Length) bytes, SHA-256 matched)."
+
+            $manifest = if ($WorkDir) { Get-WinUtilISOOverlayManifest -WorkDir $WorkDir } else { $null }
+            $fastOverlay = [bool]($manifest -and $manifest.FastOverlay -and $manifest.OverlayDir)
+            $streamSource = $contentsDir
+            $overlayDir = $null
+            if ($fastOverlay) {
+                $stage = "ISO_Mounted"
+                $streamSource = Resolve-WinUtilISOSourceDrive -IsoPath ([string]$manifest.SourceIsoPath)
+                $overlayDir = [string]$manifest.OverlayDir
+                if (-not (Test-Path -LiteralPath $overlayDir)) {
+                    throw "Overlay directory not found: $overlayDir"
+                }
+            }
+
+            $sourceWimPath = Join-Path $streamSource "sources\install.wim"
+            $sourceEsdPath = Join-Path $streamSource "sources\install.esd"
+            $sourceImageFile = if (Test-Path -LiteralPath $sourceWimPath) { $sourceWimPath } elseif (Test-Path -LiteralPath $sourceEsdPath) { $sourceEsdPath } else { $null }
+            if (-not $sourceImageFile) {
+                throw "No sources\install.wim or sources\install.esd found at '$streamSource'."
+            }
+            $sourceImageLeaf = Split-Path -Path $sourceImageFile -Leaf
+            $sourceImageSize = (Get-Item -LiteralPath $sourceImageFile).Length
+
+            # Pre-wipe disk revalidation (TOCTOU)
+            $stage = "Disk_Revalidated"
+            Step-WinUtilJob -Status "Re-validating target disk..." -Percent 5
+            $currentFingerprint = Get-WinUtilDiskFingerprint -DiskNumber $DiskNumber
+            if ($currentFingerprint.BusType -ne "USB" -or $currentFingerprint.IsBoot -or $currentFingerprint.IsSystem) {
+                throw "Target Disk $DiskNumber failed removable USB safety check."
+            }
+            $matchResult = Test-WinUtilDiskFingerprintMatch -Before $PreFingerprint -After $currentFingerprint
+            if (-not $matchResult.IsMatch) {
+                throw "Target disk changed after confirmation: $($matchResult.Mismatches -join '; ')"
+            }
+
+            # Phase 1: Clean disk
+            $stage = "Disk_Wiped"
+            $diskWiped = $true
+            Write-WinUtilISOLog "Starting direct GPT NTFS + UEFI:NTFS write to Disk $DiskNumber..."
+            Step-WinUtilJob -Status "Cleaning USB drive..." -Percent 10
+
             $dpFile1 = Join-Path $env:TEMP "winutil_diskpart_$(Get-Random).txt"
+            $tempFiles.Add($dpFile1)
             "select disk $DiskNumber`nclean`nexit" | Set-Content -Path $dpFile1 -Encoding ASCII
             Write-WinUtilISOLog "Running diskpart clean on Disk $DiskNumber..."
             $dpCleanOut = diskpart /s $dpFile1
             $dpCleanOut | Where-Object { $_ -match '\S' } | ForEach-Object { Write-WinUtilISOLog "  diskpart: $_" }
-            Remove-Item $dpFile1 -Force
 
             if (($dpCleanOut -join ' ') -match 'device is not ready') {
                 Write-WinUtilISOLog "Disk $DiskNumber was not ready; waiting 5 seconds and retrying clean..."
                 Start-Sleep -Seconds 5
                 Update-Disk -Number $DiskNumber
                 $dpFile1b = Join-Path $env:TEMP "winutil_diskpart_$(Get-Random).txt"
+                $tempFiles.Add($dpFile1b)
                 "select disk $DiskNumber`nclean`nexit" | Set-Content -Path $dpFile1b -Encoding ASCII
                 diskpart /s $dpFile1b | Where-Object { $_ -match '\S' } | ForEach-Object { Write-WinUtilISOLog "  diskpart: $_" }
-                Remove-Item $dpFile1b -Force
             }
 
-            # Phase 2: Initialize as GPT
+            # Phase 2: Initialize GPT and create aligned Partition 1 (NTFS) + Partition 2 (exact 1 MiB UEFI:NTFS)
+            $stage = "GPT_Created"
+            Step-WinUtilJob -Status "Creating GPT dual-partition layout..." -Percent 20
             Start-Sleep -Seconds 2
             Update-Disk -Number $DiskNumber
             $diskObj = Get-Disk -Number $DiskNumber
@@ -123,132 +480,238 @@ function Invoke-WinUtilISOWriteUSB {
                 Write-WinUtilISOLog "Disk $DiskNumber converted to GPT (was $($diskObj.PartitionStyle))."
             }
 
-            # Phase 3: Create FAT32 partition via diskpart, then format with Format-Volume
-            # (diskpart's 'format' command can fail with "no volume selected" on fresh/never-formatted drives)
-            $volLabel = "W11-" + (Get-Date).ToString('yyMMdd')
-            $dpFile2  = Join-Path $env:TEMP "winutil_diskpart2_$(Get-Random).txt"
-            $maxFat32PartitionMB = 32768
-            $diskSizeMB = [int][Math]::Floor((Get-Disk -Number $DiskNumber).Size / 1MB)
-            $createPartitionCommand = "create partition primary"
-            if ($diskSizeMB -gt $maxFat32PartitionMB) {
-                $createPartitionCommand = "create partition primary size=$maxFat32PartitionMB"
-                Write-WinUtilISOLog "Disk $DiskNumber is $diskSizeMB MB; creating FAT32 partition capped at $maxFat32PartitionMB MB (32 GB)."
+            $oneMiB = [int64]1048576
+            $diskSize = [int64](Get-Disk -Number $DiskNumber).Size
+            # Reserve 1 MiB at start (GPT header + alignment), 1 MiB for UEFI:NTFS, and trailing backup GPT slack (1 MiB)
+            $usableEnd = [int64]([Math]::Floor(($diskSize - $oneMiB) / $oneMiB) * $oneMiB)
+            $part1Offset = $oneMiB
+            $part2Size = $oneMiB
+            $part1Size = $usableEnd - $part1Offset - $part2Size
+            if ($part1Size -lt (64 * $oneMiB)) {
+                throw "Disk $DiskNumber is too small for Windows 11 GPT NTFS + UEFI:NTFS layout."
             }
+            $part1SizeMB = [int][Math]::Floor($part1Size / $oneMiB)
+            $part1ExactSize = [int64]$part1SizeMB * $oneMiB
+            $part2Offset = $part1Offset + $part1ExactSize
 
+            $dpFile2 = Join-Path $env:TEMP "winutil_diskpart2_$(Get-Random).txt"
+            $tempFiles.Add($dpFile2)
             @(
                 "select disk $DiskNumber"
-                $createPartitionCommand
+                "create partition primary offset=1024 size=$part1SizeMB"
+                "create partition primary size=1"
                 "exit"
             ) | Set-Content -Path $dpFile2 -Encoding ASCII
-            Write-WinUtilISOLog "Creating partitions on Disk $DiskNumber..."
+            Write-WinUtilISOLog "Creating Partition 1 ($part1SizeMB MB NTFS) and Partition 2 (1 MiB UEFI:NTFS)..."
             diskpart /s $dpFile2 | Where-Object { $_ -match '\S' } | ForEach-Object { Write-WinUtilISOLog "  diskpart: $_" }
-            Remove-Item $dpFile2 -Force
 
-            Step-WinUtilJob -Status "Formatting USB partition..." -Percent 25
             Start-Sleep -Seconds 3
             Update-Disk -Number $DiskNumber
-
-            $partitions = Get-Partition -DiskNumber $DiskNumber
-            Write-WinUtilISOLog "Partitions on Disk $DiskNumber after creation: $($partitions.Count)"
-            foreach ($p in $partitions) {
-                Write-WinUtilISOLog "  Partition $($p.PartitionNumber)  Type=$($p.Type)  Letter=$($p.DriveLetter)  Size=$([math]::Round($p.Size/1MB))MB"
+            $partitions = @(Get-Partition -DiskNumber $DiskNumber | Sort-Object PartitionNumber)
+            if ($partitions.Count -lt 2) {
+                throw "Expected 2 partitions on Disk $DiskNumber, found $($partitions.Count)."
+            }
+            $ntfsPart = $partitions[0]
+            $uefiPart = $partitions[1]
+            $part2Offset = [int64]$uefiPart.Offset
+            $part2ActualSize = [int64]$uefiPart.Size
+            if ($part2ActualSize -ne $constants.UefiNtfsImageSize) {
+                throw "Partition 2 size mismatch: expected $($constants.UefiNtfsImageSize) bytes, got $part2ActualSize bytes."
             }
 
-            $winpePart = $partitions | Where-Object { $_.Type -eq "Basic" } | Select-Object -Last 1
-            if (-not $winpePart) {
-                throw "Could not find the Basic partition on Disk $DiskNumber after creation."
+            # Hide Partition 2 before writing so Windows never auto-mounts or mutates it
+            if ($uefiPart.DriveLetter) {
+                try {
+                    Remove-PartitionAccessPath -DiskNumber $DiskNumber -PartitionNumber $uefiPart.PartitionNumber -AccessPath "$($uefiPart.DriveLetter):" -ErrorAction SilentlyContinue
+                } catch {}
             }
+            $dpHide2 = Join-Path $env:TEMP "winutil_diskpart_hide_$(Get-Random).txt"
+            $tempFiles.Add($dpHide2)
+            @(
+                "select disk $DiskNumber"
+                "select partition $($uefiPart.PartitionNumber)"
+                "gpt attributes=$($constants.GptPreWriteAttributes)"
+                "exit"
+            ) | Set-Content -Path $dpHide2 -Encoding ASCII
+            diskpart /s $dpHide2 | Where-Object { $_ -match '\S' } | ForEach-Object { Write-WinUtilISOLog "  diskpart: $_" }
 
-            # Format using Format-Volume (reliable on fresh drives; diskpart format fails
-            # with 'no volume selected' when the partition has never been formatted before)
-            Write-WinUtilISOLog "Formatting Partition $($winpePart.PartitionNumber) as FAT32 (label: $volLabel)..."
-            Get-Partition -DiskNumber $DiskNumber -PartitionNumber $winpePart.PartitionNumber |
-                Format-Volume -FileSystem FAT32 -NewFileSystemLabel $volLabel -Force -Confirm:$false
-            Write-WinUtilISOLog "Partition $($winpePart.PartitionNumber) formatted as FAT32."
+            # Phase 3: Format Partition 1 as NTFS (no WIM splitting required!)
+            $stage = "NTFS_Formatted"
+            $volLabel = "W11-" + (Get-Date).ToString('yyMMdd')
+            Step-WinUtilJob -Status "Formatting Partition 1 as NTFS..." -Percent 30
+            Write-WinUtilISOLog "Formatting Partition $($ntfsPart.PartitionNumber) as NTFS (label: $volLabel)..."
+            Get-Partition -DiskNumber $DiskNumber -PartitionNumber $ntfsPart.PartitionNumber |
+                Format-Volume -FileSystem NTFS -NewFileSystemLabel $volLabel -Force -Confirm:$false | Out-Null
 
-            Step-WinUtilJob -Status "Assigning drive letters..." -Percent 30
             Start-Sleep -Seconds 2
             Update-Disk -Number $DiskNumber
+            try {
+                if ($ntfsPart.DriveLetter) {
+                    Remove-PartitionAccessPath -DiskNumber $DiskNumber -PartitionNumber $ntfsPart.PartitionNumber -AccessPath "$($ntfsPart.DriveLetter):" -ErrorAction SilentlyContinue
+                }
+            } catch {}
 
-            try { Remove-PartitionAccessPath -DiskNumber $DiskNumber -PartitionNumber $winpePart.PartitionNumber -AccessPath "$($winpePart.DriveLetter):" } catch { Write-WinUtilISOLog -Level "WARN" -Message "Could not remove existing partition access path: $_" }
             $usbLetter = Get-WinUtilFreeDriveLetter
             if (-not $usbLetter) { throw "No free drive letters (D-Z) available to assign to the USB data partition." }
-            Set-Partition -DiskNumber $DiskNumber -PartitionNumber $winpePart.PartitionNumber -NewDriveLetter $usbLetter
-            Write-WinUtilISOLog "Assigned drive letter $usbLetter to WINPE partition (Partition $($winpePart.PartitionNumber))."
-            Start-Sleep -Seconds 2
+            Set-Partition -DiskNumber $DiskNumber -PartitionNumber $ntfsPart.PartitionNumber -NewDriveLetter $usbLetter
+            Write-WinUtilISOLog "Assigned drive letter $usbLetter to NTFS data partition (Partition $($ntfsPart.PartitionNumber))."
 
             $usbDrive = "${usbLetter}:"
             $retries = 0
-            while (-not (Test-Path $usbDrive) -and $retries -lt 6) {
+            while (-not (Test-Path -LiteralPath $usbDrive) -and $retries -lt 6) {
                 $retries++
                 Write-WinUtilISOLog "Waiting for $usbDrive to become accessible (attempt $retries/6)..."
                 Start-Sleep -Seconds 2
             }
-            if (-not (Test-Path $usbDrive)) { throw "Drive $usbDrive is not accessible after letter assignment." }
-            Write-WinUtilISOLog "USB data partition: $usbDrive"
+            if (-not (Test-Path -LiteralPath $usbDrive)) { throw "Drive $usbDrive is not accessible after letter assignment." }
 
-            $contentSizeBytes = (Get-ChildItem -LiteralPath $contentsDir -File -Recurse -Force | Measure-Object -Property Length -Sum).Sum
+            # Phase 4: Raw-write verified 1 MiB uefi-ntfs.img to Partition 2 & lock attributes
+            $stage = "UEFI_NTFS_Written"
+            Step-WinUtilJob -Status "Writing UEFI:NTFS bootloader..." -Percent 40
+            Write-WinUtilISOLog "Raw-writing verified UEFI:NTFS image to Partition $($uefiPart.PartitionNumber) at offset $part2Offset..."
+            Initialize-WinUtilRawDiskIOType
+            [WinUtil.RawDiskIO]::WriteSectorAligned($DiskNumber, $part2Offset, $uefiNtfsBytes)
+
+            $dpAttr = Join-Path $env:TEMP "winutil_diskpart_attr_$(Get-Random).txt"
+            $tempFiles.Add($dpAttr)
+            @(
+                "select disk $DiskNumber"
+                "select partition $($uefiPart.PartitionNumber)"
+                "gpt attributes=$($constants.GptLockedAttributes)"
+                "exit"
+            ) | Set-Content -Path $dpAttr -Encoding ASCII
+            diskpart /s $dpAttr | Where-Object { $_ -match '\S' } | ForEach-Object { Write-WinUtilISOLog "  diskpart: $_" }
+            Write-WinUtilISOLog "Partition $($uefiPart.PartitionNumber) locked with GPT attributes $($constants.GptLockedAttributes) (no drive letter)."
+
+            # Capacity check before copy
+            $contentSizeBytes = (Get-ChildItem -LiteralPath $streamSource -File -Recurse -Force | Measure-Object -Property Length -Sum).Sum
+            if ($fastOverlay -and $overlayDir) {
+                $overlaySizeBytes = (Get-ChildItem -LiteralPath $overlayDir -File -Recurse -Force | Measure-Object -Property Length -Sum).Sum
+                if ($overlaySizeBytes) { $contentSizeBytes += $overlaySizeBytes }
+            }
             if (-not $contentSizeBytes) { $contentSizeBytes = 0 }
             $usbVolume = Get-Volume -DriveLetter $usbLetter
-            $partitionCapacityBytes = [int64]$usbVolume.Size
             $partitionFreeBytes = [int64]$usbVolume.SizeRemaining
-
-            $contentSizeGB = [math]::Round($contentSizeBytes / 1GB, 2)
-            $partitionCapacityGB = [math]::Round($partitionCapacityBytes / 1GB, 2)
-            $partitionFreeGB = [math]::Round($partitionFreeBytes / 1GB, 2)
-
-            Write-WinUtilISOLog "Source content size: $contentSizeGB GB. USB partition capacity: $partitionCapacityGB GB, free: $partitionFreeGB GB."
-
-            if ($contentSizeBytes -gt $partitionCapacityBytes) {
-                throw "ISO content ($contentSizeGB GB) is larger than the USB partition capacity ($partitionCapacityGB GB). Use a larger USB drive or reduce image size."
-            }
-
+            Write-WinUtilISOLog "Content size: $([math]::Round($contentSizeBytes / 1GB, 2)) GB. USB NTFS free: $([math]::Round($partitionFreeBytes / 1GB, 2)) GB."
             if ($contentSizeBytes -gt $partitionFreeBytes) {
-                throw "Insufficient free space on USB partition. Required: $contentSizeGB GB, available: $partitionFreeGB GB."
+                throw "Insufficient free space on USB NTFS partition. Required: $([math]::Round($contentSizeBytes / 1GB, 2)) GB, available: $([math]::Round($partitionFreeBytes / 1GB, 2)) GB."
             }
 
-            Step-WinUtilJob -Status "Copying Windows 11 files to USB..." -Percent 45
+            # Phase 5: High-speed direct streaming (/J for large WIM/ESD + bounded /MT for remaining files)
+            $stage = "ISO_Streamed"
+            Step-WinUtilJob -Status "Streaming $sourceImageLeaf (unbuffered I/O)..." -Percent 55
+            $usbSourcesDir = Join-Path $usbDrive "sources"
+            New-Item -ItemType Directory -Path $usbSourcesDir -Force | Out-Null
+            Write-WinUtilISOLog "Streaming $sourceImageLeaf directly with robocopy /J (no WIM splitting)..."
+            Invoke-WinUtilRobocopy -Source (Join-Path $streamSource "sources") -Destination $usbSourcesDir -Arguments @($sourceImageLeaf, "/J", "/NFL", "/NDL", "/NJH", "/NJS")
 
-            # Copy files; split install.wim if > 4 GB (FAT32 limit)
-            $installWim = Join-Path $contentsDir "sources\install.wim"
-            if (Test-Path $installWim) {
-                $wimSizeMB = [math]::Round((Get-Item $installWim).Length / 1MB)
-                if ($wimSizeMB -gt 3800) {
-                    Write-WinUtilISOLog "install.wim is $wimSizeMB MB - splitting for FAT32 compatibility... This will take several minutes."
-                    Set-ItemProperty -LiteralPath $installWim -Name IsReadOnly -Value $false
-                    $splitDest = Join-Path $usbDrive "sources\install.swm"
-                    New-Item -ItemType Directory -Path (Split-Path $splitDest) -Force | Out-Null
-                    Split-WindowsImage -ImagePath $installWim -SplitImagePath $splitDest -FileSize 3800 -CheckIntegrity
-                    Write-WinUtilISOLog "install.wim split complete."
-                    Write-WinUtilISOLog "Copying remaining files to USB..."
-                    Invoke-WinUtilRobocopy -Source $contentsDir -Destination $usbDrive -Arguments @("/E","/XF","install.wim","/NFL","/NDL","/NJH","/NJS")
-                } else {
-                    Invoke-WinUtilRobocopy -Source $contentsDir -Destination $usbDrive -Arguments @("/E","/NFL","/NDL","/NJH","/NJS")
+            Step-WinUtilJob -Status "Streaming remaining Windows 11 files..." -Percent 70
+            Write-WinUtilISOLog "Streaming remaining files with robocopy /E /MT:$($constants.UsbRobocopyThreads)..."
+            Invoke-WinUtilRobocopy -Source $streamSource -Destination $usbDrive -Arguments @("/E", "/XF", "install.wim", "install.esd", "/MT:$($constants.UsbRobocopyThreads)", "/NFL", "/NDL", "/NJH", "/NJS")
+
+            # Phase 6: Merge lightweight overlay when in Fast Overlay mode
+            if ($fastOverlay -and $overlayDir) {
+                $stage = "Overlay_Merged"
+                Step-WinUtilJob -Status "Applying WinUtil overlay..." -Percent 85
+                Write-WinUtilISOLog "Merging lightweight overlay from $overlayDir onto $usbDrive..."
+                Invoke-WinUtilRobocopy -Source $overlayDir -Destination $usbDrive -Arguments @("/E", "/NFL", "/NDL", "/NJH", "/NJS")
+                $stalePid = Join-Path $usbDrive "sources\PID.txt"
+                if (Test-Path -LiteralPath $stalePid) {
+                    Remove-Item -LiteralPath $stalePid -Force -ErrorAction SilentlyContinue
                 }
-            } else {
-                Invoke-WinUtilRobocopy -Source $contentsDir -Destination $usbDrive -Arguments @("/E","/NFL","/NDL","/NJH","/NJS")
             }
 
-            Step-WinUtilJob -Status "Finalising USB drive..." -Percent 90
-            Write-WinUtilISOLog "Files copied to USB."
+            # Phase 7: Mandatory Post-Write Verification Checklist
+            $stage = "Post_Write_Verified"
+            Step-WinUtilJob -Status "Flushing and verifying USB drive..." -Percent 92
+            Write-WinUtilISOLog "Flushing NTFS volume cache for $usbLetter`:..."
+            Write-VolumeCache -DriveLetter $usbLetter
+
+            # Check 1: NTFS Partition 1 readable
+            $verifyVol = Get-Volume -DriveLetter $usbLetter -ErrorAction Stop
+            if ($verifyVol.FileSystem -ne "NTFS") {
+                throw "Post-write verification failed: Partition 1 filesystem is '$($verifyVol.FileSystem)', expected 'NTFS'."
+            }
+
+            # Check 2: install.wim / install.esd
+            $destImageFile = Join-Path $usbDrive "sources\$sourceImageLeaf"
+            if (-not (Test-Path -LiteralPath $destImageFile)) {
+                throw "Post-write verification failed: missing $destImageFile."
+            }
+            $destImageSize = (Get-Item -LiteralPath $destImageFile).Length
+            if ($fastOverlay -and $destImageSize -ne $sourceImageSize) {
+                throw "Post-write verification failed: $sourceImageLeaf byte size mismatch (expected $sourceImageSize, got $destImageSize)."
+            }
+
+            # Check 3: Critical boot files
+            foreach ($rel in @("efi\boot\bootx64.efi", "efi\microsoft\boot\bcd", "sources\boot.wim")) {
+                $checkPath = Join-Path $usbDrive $rel
+                if (-not (Test-Path -LiteralPath $checkPath) -or (Get-Item -LiteralPath $checkPath).Length -le 0) {
+                    throw "Post-write verification failed: missing or empty critical boot file '$rel'."
+                }
+            }
+
+            # Check 4: Overlay files + Negative Invariant check
+            $destUnattend = Join-Path $usbDrive "autounattend.xml"
+            if (-not (Test-Path -LiteralPath $destUnattend)) {
+                throw "Post-write verification failed: missing autounattend.xml."
+            }
+            if (-not (Test-Path -LiteralPath (Join-Path $usbDrive 'sources\$OEM$'))) {
+                throw "Post-write verification failed: missing sources\`$OEM`$."
+            }
+            if ($manifest -and $manifest.EditionId -and -not (Test-Path -LiteralPath (Join-Path $usbDrive "sources\ei.cfg"))) {
+                throw "Post-write verification failed: missing sources\ei.cfg."
+            }
+            if ($manifest -and ($manifest.BypassHardware -eq $false)) {
+                $unattendBody = (Get-Content -LiteralPath $destUnattend -Raw) -replace '<!--[\s\S]*?-->', ''
+                if ($unattendBody -match 'LabConfig|BypassTPMCheck|BypassSecureBootCheck|BypassRAMCheck|BypassCPUCheck|BypassStorageCheck|AllowUpgradesWithUnsupportedTPMOrCPU') {
+                    throw "Post-write verification failed: negative invariant violated (hardware bypass key found in autounattend.xml)."
+                }
+            }
+
+            # Check 5: Partition 2 exact 1 MiB geometry, no drive letter, raw SHA-256 read-back
+            Update-Disk -Number $DiskNumber
+            $verifyPart2 = Get-Partition -DiskNumber $DiskNumber -PartitionNumber $uefiPart.PartitionNumber -ErrorAction Stop
+            if ($verifyPart2.Size -ne $constants.UefiNtfsImageSize) {
+                throw "Post-write verification failed: Partition 2 size is $($verifyPart2.Size) bytes (expected $($constants.UefiNtfsImageSize))."
+            }
+            if ($verifyPart2.DriveLetter) {
+                throw "Post-write verification failed: Partition 2 unexpectedly has drive letter '$($verifyPart2.DriveLetter)'."
+            }
+            $readBackBytes = [WinUtil.RawDiskIO]::ReadSectorAligned($DiskNumber, [int64]$verifyPart2.Offset, $constants.UefiNtfsImageSize)
+            $readBackHash = Get-WinUtilByteArraySha256 -Bytes $readBackBytes
+            if ($readBackHash -ne $constants.UefiNtfsImageSha256) {
+                throw "Post-write verification failed: Partition 2 SHA-256 mismatch (expected $($constants.UefiNtfsImageSha256), got $readBackHash)."
+            }
+
+            Write-WinUtilISOLog "Post-write verification passed (all 6 checks OK, UEFI:NTFS SHA-256 verified)."
             Step-WinUtilJob -Status "USB write complete" -Percent 100
             Write-WinUtilISOLog "USB drive is ready for use."
 
             Invoke-WPFUIThread -Parameters @{ DiskNumber = $DiskNumber } -ScriptBlock {
                 param($DiskNumber)
 
-                $sync["WPFWin11ISODoneLabel"].Text = "Disk $DiskNumber is ready to boot from."
+                $sync["WPFWin11ISODoneLabel"].Text = "Disk $DiskNumber is ready to boot from (GPT NTFS + UEFI:NTFS)."
                 $sync["WPFWin11ISODonePanel"].Visibility = "Visible"
             }
             Set-WinUtilISOStep -Step "Output"
-            Show-WinUtilMessage -Message "USB drive created successfully!`n`nYou can now boot from this drive to install Windows 11." -Title "USB Ready" -Button "OK" -Icon "Info" | Out-Null
+            Show-WinUtilMessage -Message "USB drive created and verified successfully!`n`nYou can now boot from Disk $DiskNumber to install Windows 11." -Title "USB Ready" -Button "OK" -Icon "Info" | Out-Null
         } catch {
-            Write-WinUtilISOLog -Level "ERROR" -Message "USB write failed: $_"
+            if ($diskWiped) {
+                Write-WinUtilISOLog -Level "ERROR" -Message "USB write FAILED at stage '$stage' (after disk wipe; no rollback attempted): $_"
+            } else {
+                Write-WinUtilISOLog -Level "ERROR" -Message "USB write FAILED at stage '$stage' (target disk left untouched): $_"
+            }
             $_.Exception.Data["WinUtilErrorReported"] = $true
             Set-WinUtilISOStep -Step "Output"
-            Show-WinUtilMessage -Message "USB write failed:`n`n$_" -Title "USB Write Error" -Button "OK" -Icon "Error" | Out-Null
+            Show-WinUtilMessage -Message "USB write failed at stage '$stage':`n`n$_" -Title "USB Write Error" -Button "OK" -Icon "Error" | Out-Null
             throw
         } finally {
+            foreach ($tf in $tempFiles) {
+                if ($tf -and (Test-Path -LiteralPath $tf)) {
+                    Remove-Item -LiteralPath $tf -Force -ErrorAction SilentlyContinue
+                }
+            }
             Invoke-WPFUIThread -ScriptBlock {
                 $sync["WPFWin11ISOWriteUSBButton"].IsEnabled = $true
 

@@ -351,6 +351,97 @@ function Invoke-WinUtilISOMountAndVerify {
     }
 }
 
+function Initialize-WinUtilISOBrowserOptions {
+    $combo = $sync["WPFWin11ISOBrowserComboBox"]
+    if (-not $combo) { return }
+
+    $combo.Items.Clear()
+    [void]$combo.Items.Add("None")
+    foreach ($browser in @(Get-WinUtilISOBrowserCatalog)) {
+        [void]$combo.Items.Add($browser.DisplayName)
+    }
+    $combo.SelectedIndex = 0
+}
+
+function Update-WinUtilISOModifySummary {
+    $bypassChecked = $sync["WPFWin11ISOBypassHardware"] -and $sync["WPFWin11ISOBypassHardware"].IsChecked -eq $true
+    $removeEdgeChecked = $sync["WPFWin11ISORemoveEdge"] -and $sync["WPFWin11ISORemoveEdge"].IsChecked -eq $true
+    $browserSelected = if ($sync["WPFWin11ISOBrowserComboBox"] -and $sync["WPFWin11ISOBrowserComboBox"].SelectedItem) {
+        [string]$sync["WPFWin11ISOBrowserComboBox"].SelectedItem
+    } else {
+        "None"
+    }
+
+    if ($sync["WPFWin11ISOSummaryBypassRow"]) {
+        $sync["WPFWin11ISOSummaryBypassRow"].Visibility = if ($bypassChecked) { "Visible" } else { "Collapsed" }
+    }
+    if ($sync["WPFWin11ISOSummaryEdgeRow"]) {
+        $sync["WPFWin11ISOSummaryEdgeRow"].Visibility = if ($removeEdgeChecked) { "Visible" } else { "Collapsed" }
+    }
+    if ($sync["WPFWin11ISOSummaryBrowserRow"]) {
+        if ($browserSelected -and $browserSelected -ne "None") {
+            $sync["WPFWin11ISOSummaryBrowserText"].Text = "Installs $browserSelected offline and attempts to set it as default browser"
+            $sync["WPFWin11ISOSummaryBrowserRow"].Visibility = "Visible"
+        } else {
+            $sync["WPFWin11ISOSummaryBrowserRow"].Visibility = "Collapsed"
+        }
+    }
+    if ($sync["WPFWin11ISOEdgeWarning"]) {
+        $sync["WPFWin11ISOEdgeWarning"].Visibility = if ($removeEdgeChecked -and $browserSelected -eq "None") { "Visible" } else { "Collapsed" }
+    }
+}
+
+function Get-WinUtilISOOverlayManifest {
+    param([string]$WorkDir)
+
+    if ([string]::IsNullOrWhiteSpace($WorkDir)) { return $null }
+    $manifestPath = Join-Path $WorkDir "winutil_overlay.json"
+    if (-not (Test-Path -LiteralPath $manifestPath)) { return $null }
+    try {
+        return (Get-Content -LiteralPath $manifestPath -Raw -ErrorAction Stop | ConvertFrom-Json)
+    } catch {
+        return $null
+    }
+}
+
+function Save-WinUtilISOOverlayManifest {
+    param(
+        [Parameter(Mandatory)][string]$WorkDir,
+        [Parameter(Mandatory)][hashtable]$Manifest
+    )
+
+    $manifestPath = Join-Path $WorkDir "winutil_overlay.json"
+    $json = $Manifest | ConvertTo-Json -Depth 5
+    Set-Content -LiteralPath $manifestPath -Value $json -Encoding UTF8 -Force
+}
+
+function Resolve-WinUtilISOSourceDrive {
+    param(
+        [Parameter(Mandatory)][string]$IsoPath
+    )
+
+    if (-not (Test-Path -LiteralPath $IsoPath)) {
+        throw "Source Windows 11 ISO was not found: $IsoPath"
+    }
+
+    $diskImage = Get-DiskImage -ImagePath $IsoPath -ErrorAction SilentlyContinue
+    if (-not $diskImage -or -not $diskImage.Attached) {
+        Write-WinUtilISOLog "Mounting source ISO for streaming: $IsoPath"
+        Mount-DiskImage -ImagePath $IsoPath -ErrorAction Stop | Out-Null
+    }
+
+    $letter = $null
+    $mountClock = [System.Diagnostics.Stopwatch]::StartNew()
+    while (-not $letter -and $mountClock.Elapsed.TotalSeconds -lt 60) {
+        Start-Sleep -Milliseconds 500
+        $letter = (Get-DiskImage -ImagePath $IsoPath | Get-Volume).DriveLetter
+    }
+    if (-not $letter) {
+        throw "Source ISO mounted but no drive letter appeared within 60 seconds: $IsoPath"
+    }
+    return "${letter}:"
+}
+
 function Invoke-WinUtilISOModify {
     $isoPath     = $sync["Win11ISOImagePath"]
     $driveLetter = $sync["Win11ISODriveLetter"]
@@ -369,6 +460,19 @@ function Invoke-WinUtilISOModify {
         $selectedWimIndex = $sync["Win11ISOImageInfo"][0].ImageIndex
     }
     $selectedEditionName = if ($selectedItem) { ($selectedItem -replace '^\d+:\s*', '') } else { "Unknown" }
+
+    $bypassHardware = $sync["WPFWin11ISOBypassHardware"] -and $sync["WPFWin11ISOBypassHardware"].IsChecked -eq $true
+    $removeEdge     = $sync["WPFWin11ISORemoveEdge"] -and $sync["WPFWin11ISORemoveEdge"].IsChecked -eq $true
+    $replacementBrowser = if ($sync["WPFWin11ISOBrowserComboBox"] -and $sync["WPFWin11ISOBrowserComboBox"].SelectedItem) {
+        [string]$sync["WPFWin11ISOBrowserComboBox"].SelectedItem
+    } else {
+        "None"
+    }
+    $injectDrivers  = $sync["WPFWin11ISOInjectDrivers"].IsChecked -eq $true
+
+    if ($removeEdge -and $replacementBrowser -eq "None") {
+        Write-WinUtilISOLog -Level "WARN" -Message "Warning: Microsoft Edge removal is enabled with no replacement browser selected. Windows will have no preinstalled web browser."
+    }
 
     # A fresh working directory per run; existing-work detection is only for resuming an export
     $workDir = Join-Path $env:TEMP "WinUtil_Win11ISO_$(Get-Date -Format 'yyyyMMdd_HHmmss')"
@@ -391,77 +495,149 @@ function Invoke-WinUtilISOModify {
         SelectedWimIndex    = $selectedWimIndex
         SelectedEditionName = $selectedEditionName
         AutounattendContent = $autounattendContent
-        InjectDrivers       = $sync["WPFWin11ISOInjectDrivers"].IsChecked -eq $true
+        InjectDrivers       = $injectDrivers
+        BypassHardware      = $bypassHardware
+        RemoveEdge          = $removeEdge
+        ReplacementBrowser  = $replacementBrowser
     } -ScriptBlock {
-        param($isoPath, $DriveLetter, $WimPath, $workDir, $SelectedWimIndex, $SelectedEditionName, $AutounattendContent, $InjectDrivers)
+        param($isoPath, $DriveLetter, $WimPath, $workDir, $SelectedWimIndex, $SelectedEditionName, $AutounattendContent, $InjectDrivers, $BypassHardware, $RemoveEdge, $ReplacementBrowser)
 
         Invoke-WPFUIThread -ScriptBlock {
             $sync["WPFWin11ISOModifyButton"].IsEnabled = $false
         }
-        $workingLabel = if ($InjectDrivers) { "Modifying install.wim" } else { "Preparing setup media" }
+        $workingLabel = if ($InjectDrivers) { "Modifying install.wim" } else { "Preparing lightweight overlay" }
         Set-WinUtilISOStep -Step "Working" -Label $workingLabel
 
         $modified = $false
+        $fastOverlay = -not $InjectDrivers
         try {
             Write-WinUtilISOLog "Selected edition: $SelectedEditionName (Index $SelectedWimIndex)"
+            Write-WinUtilISOLog "Options: Drivers=$InjectDrivers, BypassHardware=$BypassHardware, RemoveEdge=$RemoveEdge, Browser=$ReplacementBrowser, FastOverlay=$fastOverlay"
             Write-WinUtilISOLog "Creating working directory: $workDir"
 
-            $isoContents = Join-Path $workDir "iso_contents"
-            New-Item -ItemType Directory -Path $isoContents -Force | Out-Null
-            Step-WinUtilJob -Status "Copying ISO contents..." -Percent 10
-
-            Write-WinUtilISOLog "Copying ISO contents from $DriveLetter to $isoContents..."
-            Invoke-WinUtilRobocopy -Source $DriveLetter -Destination $isoContents -Arguments @("/E","/NFL","/NDL","/NJH","/NJS")
-            Write-WinUtilISOLog "ISO contents copied."
-            Step-WinUtilJob -Status "Preparing setup media..." -Percent 25
-
             $sourceImageFileName = Split-Path $WimPath -Leaf
-            $localWim = Join-Path $isoContents "sources\$sourceImageFileName"
-            if (-not (Test-Path $localWim)) {
-                throw "Copied ISO image file not found: sources\$sourceImageFileName"
+            $logAdapter = {
+                param($m)
+                if ($m -like "Warning:*") {
+                    # The job wrapper records WarningRecord output in the session log. Only
+                    # append here to the ISO status control so the same warning is not doubled.
+                    Write-WinUtilISOLog -Level "WARN" -Message $m -SkipSessionLog
+                    Write-Warning $m
+                } else {
+                    Write-WinUtilISOLog $m
+                }
             }
 
-            Write-WinUtilISOLog "Writing autounattend.xml and edition selection..."
-            $driversInjected = [ref]$false
-            Invoke-WinUtilISOScript -ISOContentsDir $isoContents `
-                -AutoUnattendXml $AutounattendContent `
-                -InjectCurrentSystemDrivers $InjectDrivers `
-                -InstallImagePath $localWim `
-                -InstallImageIndex $SelectedWimIndex `
-                -InstallEditionId (Get-WinUtilImageEditionId -ImagePath $localWim -ImageIndex $SelectedWimIndex -EditionName $SelectedEditionName) `
-                -Log {
-                    param($m)
-                    if ($m -like "Warning:*") {
-                        # The job wrapper records WarningRecord output in the session log. Only
-                        # append here to the ISO status control so the same warning is not doubled.
-                        Write-WinUtilISOLog -Level "WARN" -Message $m -SkipSessionLog
-                        Write-Warning $m
-                    } else {
-                        Write-WinUtilISOLog $m
-                    }
-                } `
-                -DriversInjected $driversInjected
+            if ($fastOverlay) {
+                $overlayDir = Join-Path $workDir "overlay"
+                New-Item -ItemType Directory -Path $overlayDir -Force | Out-Null
+                Step-WinUtilJob -Status "Generating lightweight overlay..." -Percent 25
 
-            if ($driversInjected.Value) {
-                Step-WinUtilJob -Status "Finalizing install image..." -Percent 70
-                Write-WinUtilISOLog "Added current-system drivers to $sourceImageFileName index $SelectedWimIndex."
-            } elseif ($InjectDrivers) {
-                Step-WinUtilJob -Status "Preserving install image..." -Percent 70
-                Write-WinUtilISOLog "No current-system drivers were injected into $sourceImageFileName index $SelectedWimIndex; install.wim was left unchanged. Review the warning log entries for details."
+                $editionId = Get-WinUtilImageEditionId -ImagePath $WimPath -ImageIndex $SelectedWimIndex -EditionName $SelectedEditionName
+                Write-WinUtilISOLog "Fast Overlay Mode enabled: skipping full ISO copy to temp storage."
+                if ($ReplacementBrowser -and $ReplacementBrowser -ne "None") {
+                    Step-WinUtilJob -Status "Downloading & verifying $ReplacementBrowser..." -Percent 40
+                }
+
+                $driversInjected = [ref]$false
+                Invoke-WinUtilISOScript -ISOContentsDir $overlayDir `
+                    -AutoUnattendXml $AutounattendContent `
+                    -InjectCurrentSystemDrivers $false `
+                    -BypassHardwareRequirements $BypassHardware `
+                    -RemoveEdge $RemoveEdge `
+                    -ReplacementBrowser $ReplacementBrowser `
+                    -InstallImagePath $WimPath `
+                    -InstallImageIndex $SelectedWimIndex `
+                    -InstallEditionId $editionId `
+                    -Log $logAdapter `
+                    -DriversInjected $driversInjected
+
+                Save-WinUtilISOOverlayManifest -WorkDir $workDir -Manifest @{
+                    FastOverlay        = $true
+                    SourceIsoPath      = $isoPath
+                    SourceWimFileName  = $sourceImageFileName
+                    OverlayDir         = $overlayDir
+                    ContentsDir        = $null
+                    SelectedWimIndex   = $SelectedWimIndex
+                    EditionId          = $editionId
+                    BypassHardware     = [bool]$BypassHardware
+                    RemoveEdge         = [bool]$RemoveEdge
+                    ReplacementBrowser = $ReplacementBrowser
+                    InjectDrivers      = $false
+                    CreatedAt          = (Get-Date).ToString("o")
+                }
+
+                $sync["Win11ISOWorkDir"]     = $workDir
+                $sync["Win11ISOContentsDir"] = $overlayDir
+
+                Step-WinUtilJob -Status "Overlay ready" -Percent 100
+                Write-WinUtilISOLog "Lightweight overlay prepared (source ISO kept mounted for fast USB streaming). Choose an output option in the last step."
             } else {
-                Step-WinUtilJob -Status "Preserving install image..." -Percent 70
-                Write-WinUtilISOLog "Preserved the original $sourceImageFileName without mounting, exporting, or modifying it."
+                $isoContents = Join-Path $workDir "iso_contents"
+                New-Item -ItemType Directory -Path $isoContents -Force | Out-Null
+                Step-WinUtilJob -Status "Copying ISO contents..." -Percent 10
+
+                Write-WinUtilISOLog "Copying ISO contents from $DriveLetter to $isoContents..."
+                Invoke-WinUtilRobocopy -Source $DriveLetter -Destination $isoContents -Arguments @("/E","/NFL","/NDL","/NJH","/NJS")
+                Write-WinUtilISOLog "ISO contents copied."
+                Step-WinUtilJob -Status "Preparing setup media..." -Percent 25
+
+                $localWim = Join-Path $isoContents "sources\$sourceImageFileName"
+                if (-not (Test-Path $localWim)) {
+                    throw "Copied ISO image file not found: sources\$sourceImageFileName"
+                }
+
+                $editionId = Get-WinUtilImageEditionId -ImagePath $localWim -ImageIndex $SelectedWimIndex -EditionName $SelectedEditionName
+                Write-WinUtilISOLog "Writing autounattend.xml and edition selection..."
+                $driversInjected = [ref]$false
+                Invoke-WinUtilISOScript -ISOContentsDir $isoContents `
+                    -AutoUnattendXml $AutounattendContent `
+                    -InjectCurrentSystemDrivers $InjectDrivers `
+                    -BypassHardwareRequirements $BypassHardware `
+                    -RemoveEdge $RemoveEdge `
+                    -ReplacementBrowser $ReplacementBrowser `
+                    -InstallImagePath $localWim `
+                    -InstallImageIndex $SelectedWimIndex `
+                    -InstallEditionId $editionId `
+                    -Log $logAdapter `
+                    -DriversInjected $driversInjected
+
+                if ($driversInjected.Value) {
+                    Step-WinUtilJob -Status "Finalizing install image..." -Percent 70
+                    Write-WinUtilISOLog "Added current-system drivers to $sourceImageFileName index $SelectedWimIndex."
+                } elseif ($InjectDrivers) {
+                    Step-WinUtilJob -Status "Preserving install image..." -Percent 70
+                    Write-WinUtilISOLog "No current-system drivers were injected into $sourceImageFileName index $SelectedWimIndex; install.wim was left unchanged. Review the warning log entries for details."
+                } else {
+                    Step-WinUtilJob -Status "Preserving install image..." -Percent 70
+                    Write-WinUtilISOLog "Preserved the original $sourceImageFileName without mounting, exporting, or modifying it."
+                }
+
+                Save-WinUtilISOOverlayManifest -WorkDir $workDir -Manifest @{
+                    FastOverlay        = $false
+                    SourceIsoPath      = $isoPath
+                    SourceWimFileName  = $sourceImageFileName
+                    OverlayDir         = $null
+                    ContentsDir        = $isoContents
+                    SelectedWimIndex   = $SelectedWimIndex
+                    EditionId          = $editionId
+                    BypassHardware     = [bool]$BypassHardware
+                    RemoveEdge         = [bool]$RemoveEdge
+                    ReplacementBrowser = $ReplacementBrowser
+                    InjectDrivers      = [bool]$InjectDrivers
+                    CreatedAt          = (Get-Date).ToString("o")
+                }
+
+                Step-WinUtilJob -Status "Dismounting source ISO..." -Percent 80
+                Write-WinUtilISOLog "Dismounting original ISO..."
+                Dismount-DiskImage -ImagePath $isoPath -ErrorAction Stop
+
+                $sync["Win11ISOWorkDir"]     = $workDir
+                $sync["Win11ISOContentsDir"] = $isoContents
+
+                Step-WinUtilJob -Status "Modification complete" -Percent 100
+                Write-WinUtilISOLog "install.wim modification complete. Choose an output option in the last step."
             }
-
-            Step-WinUtilJob -Status "Dismounting source ISO..." -Percent 80
-            Write-WinUtilISOLog "Dismounting original ISO..."
-            Dismount-DiskImage -ImagePath $isoPath -ErrorAction Stop
-
-            $sync["Win11ISOWorkDir"]     = $workDir
-            $sync["Win11ISOContentsDir"] = $isoContents
-
-            Step-WinUtilJob -Status "Modification complete" -Percent 100
-            Write-WinUtilISOLog "install.wim modification complete. Choose an output option in the last step."
 
             Set-WinUtilISOStep -Step "Output"
             $modified = $true
@@ -533,11 +709,23 @@ function Invoke-WinUtilISOCheckExistingWork {
 
     if (-not $existingWorkDir) { return }
 
-    $isoContents = Join-Path $existingWorkDir.FullName "iso_contents"
-    if (-not (Test-Path $isoContents)) { return }
+    $manifest = Get-WinUtilISOOverlayManifest -WorkDir $existingWorkDir.FullName
+    $resumeDir = $null
+    if ($manifest -and $manifest.FastOverlay -and $manifest.OverlayDir -and (Test-Path -LiteralPath $manifest.OverlayDir)) {
+        $resumeDir = $manifest.OverlayDir
+        if ($manifest.SourceIsoPath) {
+            $sync["Win11ISOImagePath"] = [string]$manifest.SourceIsoPath
+        }
+    } else {
+        $isoContents = Join-Path $existingWorkDir.FullName "iso_contents"
+        if (Test-Path -LiteralPath $isoContents) {
+            $resumeDir = $isoContents
+        }
+    }
+    if (-not $resumeDir) { return }
 
     $sync["Win11ISOWorkDir"]     = $existingWorkDir.FullName
-    $sync["Win11ISOContentsDir"] = $isoContents
+    $sync["Win11ISOContentsDir"] = $resumeDir
 
     Set-WinUtilISOStep -Step "Output"
 
@@ -566,6 +754,20 @@ function Invoke-WinUtilISOCleanAndReset {
         Set-WinUtilISOStep -Step "Working" -Label "Starting over" -Reverse
 
         try {
+            $manifest = if ($workDir) { Get-WinUtilISOOverlayManifest -WorkDir $workDir } else { $null }
+            $isoToDismount = if ($sync["Win11ISOImagePath"]) { $sync["Win11ISOImagePath"] } elseif ($manifest -and $manifest.SourceIsoPath) { [string]$manifest.SourceIsoPath } else { $null }
+            if ($isoToDismount) {
+                try {
+                    $mountedISO = Get-DiskImage -ImagePath $isoToDismount -ErrorAction SilentlyContinue
+                    if ($mountedISO -and $mountedISO.Attached) {
+                        Write-WinUtilISOLog "Dismounting source ISO: $isoToDismount"
+                        Dismount-DiskImage -ImagePath $isoToDismount -ErrorAction Stop
+                    }
+                } catch {
+                    Write-WinUtilISOLog -Level "WARN" -Message "Could not dismount source ISO during cleanup: $_"
+                }
+            }
+
             if ($workDir) {
                 $mountDir = Join-Path $workDir "wim_mount"
                 try {
@@ -643,6 +845,10 @@ function Invoke-WinUtilISOCleanAndReset {
                 $sync["WPFWin11ISOOptionUSB"].Visibility         = "Collapsed"
                 $sync["WPFWin11ISODonePanel"].Visibility         = "Collapsed"
                 $sync["WPFWin11ISOModifyButton"].IsEnabled       = $true
+                if ($sync["WPFWin11ISOBypassHardware"]) { $sync["WPFWin11ISOBypassHardware"].IsChecked = $false }
+                if ($sync["WPFWin11ISORemoveEdge"]) { $sync["WPFWin11ISORemoveEdge"].IsChecked = $false }
+                if ($sync["WPFWin11ISOBrowserComboBox"] -and $sync["WPFWin11ISOBrowserComboBox"].Items.Count -gt 0) { $sync["WPFWin11ISOBrowserComboBox"].SelectedIndex = 0 }
+                Update-WinUtilISOModifySummary
                 $sync["WPFWin11ISOStatusLog"].Text               = "Ready. Please select a Windows 11 ISO to begin."
                 Set-WinUtilISOStep -Step "Select"
             }
@@ -679,9 +885,10 @@ function Invoke-WinUtilISOExport {
 
     Start-WinUtilJob -Name "ISO export" -Description "Building ISO" -Parameters @{
         ContentsDir = $contentsDir
+        WorkDir     = $sync["Win11ISOWorkDir"]
         OutputISO   = $dlg.FileName
     } -ScriptBlock {
-        param($contentsDir, $outputISO)
+        param($contentsDir, $WorkDir, $outputISO)
 
         Invoke-WPFUIThread -ScriptBlock { $sync["WPFWin11ISOChooseISOButton"].IsEnabled = $false }
         Set-WinUtilISOStep -Step "Working" -Label "Building the ISO file"
@@ -692,6 +899,22 @@ function Invoke-WinUtilISOExport {
                 Set-WinUtilISOStep -Step "Output"
                 Show-WinUtilMessage -Message "oscdimg.exe could not be found or installed automatically.`n`nPlease install it manually:`n  winget install -e --id Microsoft.OSCDIMG`n`nOr install the Windows ADK from:`nhttps://learn.microsoft.com/windows-hardware/get-started/adk-install" -Title "oscdimg Not Found" -Button "OK" -Icon "Warning" | Out-Null
                 throw "oscdimg.exe could not be found or installed automatically."
+            }
+
+            $manifest = if ($WorkDir) { Get-WinUtilISOOverlayManifest -WorkDir $WorkDir } else { $null }
+            if ($manifest -and $manifest.FastOverlay -and $manifest.SourceIsoPath) {
+                $materializedDir = Join-Path $WorkDir "iso_contents"
+                Step-WinUtilJob -Status "Materializing full ISO contents for export..." -Percent 5
+                Write-WinUtilISOLog "Fast Overlay mode detected: copying mounted source ISO to $materializedDir and merging overlay..."
+                $sourceDrive = Resolve-WinUtilISOSourceDrive -IsoPath ([string]$manifest.SourceIsoPath)
+                New-Item -ItemType Directory -Path $materializedDir -Force | Out-Null
+                Invoke-WinUtilRobocopy -Source $sourceDrive -Destination $materializedDir -Arguments @("/E","/NFL","/NDL","/NJH","/NJS")
+                Invoke-WinUtilRobocopy -Source ([string]$manifest.OverlayDir) -Destination $materializedDir -Arguments @("/E","/NFL","/NDL","/NJH","/NJS")
+                $stalePid = Join-Path $materializedDir "sources\PID.txt"
+                if (Test-Path -LiteralPath $stalePid) {
+                    Remove-Item -LiteralPath $stalePid -Force -ErrorAction SilentlyContinue
+                }
+                $contentsDir = $materializedDir
             }
 
             Write-WinUtilISOLog "Exporting to ISO: $outputISO"

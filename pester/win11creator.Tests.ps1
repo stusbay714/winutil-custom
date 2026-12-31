@@ -361,27 +361,245 @@ Describe "Win11 Creator setup media" {
         $content | Should -Match ([regex]::Escape('Write-WinUtilLog -Level $Level -Component "Win11Creator" -Message $Message'))
     }
 
-    It "blocks oversized install.esd before USB erase confirmation" {
-        $script:writeUsbFunction | Should -Match ([regex]::Escape('$installEsd = Join-Path $contentsDir "sources\install.esd"'))
-        $script:writeUsbFunction | Should -Match ([regex]::Escape('$esdSizeBytes -ge 4GB'))
-        $script:writeUsbFunction | Should -Match 'install\.esd file'
+    It "uses direct GPT NTFS + UEFI:NTFS without Split-WindowsImage or FAT32 4 GB esd block" {
+        $usbContent = Get-Content -Path $script:isoUsbWorkflowPath -Raw
 
-        $guardIndex = $script:writeUsbFunction.IndexOf('$installEsd = Join-Path $contentsDir "sources\install.esd"')
-        $confirmationIndex = $script:writeUsbFunction.IndexOf('Confirm USB Erase')
-        $guardIndex | Should -BeGreaterThan -1
-        $confirmationIndex | Should -BeGreaterThan $guardIndex
+        $usbContent | Should -Not -Match ([regex]::Escape('Split-WindowsImage'))
+        $usbContent | Should -Not -Match ([regex]::Escape("WinUtil's FAT32 USB format cannot store files larger than 4 GB"))
+        $usbContent | Should -Match ([regex]::Escape('-FileSystem NTFS'))
+        $usbContent | Should -Match ([regex]::Escape('GptLockedAttributes   = "0xD000000000000000"'))
+        $usbContent | Should -Match ([regex]::Escape('72683fa1250eeea772d3399277b434d4e55ba8dd0dc926e52d817e701fc2eb9e'))
+        $usbContent | Should -Match ([regex]::Escape('Write-VolumeCache'))
+        $usbContent | Should -Match ([regex]::Escape('"/J"'))
+        $usbContent | Should -Match ([regex]::Escape('/MT:$($constants.UsbRobocopyThreads)'))
+
+        foreach ($isoFile in @($script:isoUsbWorkflowPath, $script:isoWorkflowPath, $script:isoScriptPath)) {
+            (Get-Content -LiteralPath $isoFile -Raw) | Should -Not -Match '\$script:'
+        }
     }
 
-    It "clears install.wim read-only attribute before FAT32 splitting" {
-        $splitGuardIndex = $script:writeUsbFunction.IndexOf('$wimSizeMB -gt 3800')
-        $readOnlyResetIndex = $script:writeUsbFunction.IndexOf(
-            'Set-ItemProperty -LiteralPath $installWim -Name IsReadOnly -Value $false'
-        )
-        $splitCommandIndex = $script:writeUsbFunction.IndexOf('Split-WindowsImage')
+    It "validates UEFI:NTFS asset inside a clean isolated runspace with only functions and sync" {
+        $expectedSize = 1048576
+        $expectedHash = '72683fa1250eeea772d3399277b434d4e55ba8dd0dc926e52d817e701fc2eb9e'
 
-        $splitGuardIndex | Should -BeGreaterThan -1
-        $readOnlyResetIndex | Should -BeGreaterThan $splitGuardIndex
-        $splitCommandIndex | Should -BeGreaterThan $readOnlyResetIndex
+        $tokens = $null
+        $errors = $null
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile($script:isoUsbWorkflowPath, [ref]$tokens, [ref]$errors)
+        $errors.Count | Should -Be 0
+
+        $iss = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
+        $imgPath = Join-Path $script:repoRoot 'res\uefi-ntfs.img'
+        $base64 = [Convert]::ToBase64String([IO.File]::ReadAllBytes($imgPath))
+        $fakeSync = [Hashtable]::Synchronized(@{ configs = @{ uefiNtfsImgBase64 = $base64 } })
+        $iss.Variables.Add((New-Object System.Management.Automation.Runspaces.SessionStateVariableEntry -ArgumentList 'sync', $fakeSync, $null))
+
+        foreach ($fnAst in $ast.EndBlock.Statements | Where-Object { $_ -is [System.Management.Automation.Language.FunctionDefinitionAst] }) {
+            $iss.Commands.Add((New-Object System.Management.Automation.Runspaces.SessionStateFunctionEntry -ArgumentList $fnAst.Name, $fnAst.Body.GetScriptBlock().ToString()))
+        }
+
+        $runspace = [runspacefactory]::CreateRunspace($iss)
+        try {
+            $runspace.Open()
+            $ps = [powershell]::Create()
+            $ps.Runspace = $runspace
+            try {
+                [void]$ps.AddScript({
+                    $c = Get-WinUtilISOConstants
+                    $b = Get-WinUtilUefiNtfsImageBytes
+                    $h = Get-WinUtilByteArraySha256 -Bytes $b
+                    [pscustomobject]@{
+                        ConstantSize       = $c.UefiNtfsImageSize
+                        ConstantSha256     = $c.UefiNtfsImageSha256
+                        ConstantThreads    = $c.UsbRobocopyThreads
+                        DecodedLength      = $b.Length
+                        DecodedSha256      = $h
+                    }
+                })
+                $out = $ps.Invoke()
+                $ps.HadErrors | Should -BeFalse
+                $result = $out | Select-Object -First 1
+                $result.ConstantSize | Should -Be $expectedSize
+                $result.ConstantSha256 | Should -Be $expectedHash
+                $result.ConstantThreads | Should -Be 8
+                $result.DecodedLength | Should -Be $expectedSize
+                $result.DecodedSha256 | Should -Be $expectedHash
+            } finally {
+                $ps.Dispose()
+            }
+        } finally {
+            $runspace.Close()
+            $runspace.Dispose()
+        }
+    }
+
+    It "verifies pinned res\uefi-ntfs.img and compiled embedded Base64 SHA-256" {
+        $expectedSize = 1048576
+        $expectedHash = '72683fa1250eeea772d3399277b434d4e55ba8dd0dc926e52d817e701fc2eb9e'
+        $imgPath = Join-Path $script:repoRoot 'res\uefi-ntfs.img'
+        Test-Path -LiteralPath $imgPath | Should -BeTrue
+
+        $diskBytes = [IO.File]::ReadAllBytes($imgPath)
+        $diskBytes.Length | Should -Be $expectedSize
+        $diskHash = (Get-FileHash -LiteralPath $imgPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        $diskHash | Should -Be $expectedHash
+
+        $compiledPath = Join-Path $script:repoRoot 'winutil.ps1'
+        if (Test-Path -LiteralPath $compiledPath) {
+            $compiledText = Get-Content -LiteralPath $compiledPath -Raw
+            $m = [regex]::Match($compiledText, "(?s)\`$WinUtilUefiNtfsImgBase64\s*=\s*@'\r?\n(.*?)\r?\n'@")
+            $m.Success | Should -BeTrue
+            $embeddedBytes = [Convert]::FromBase64String($m.Groups[1].Value.Trim())
+            $embeddedBytes.Length | Should -Be $expectedSize
+            $sha = [System.Security.Cryptography.SHA256]::Create()
+            try {
+                $embeddedHash = ([BitConverter]::ToString($sha.ComputeHash($embeddedBytes))).Replace('-', '').ToLowerInvariant()
+            } finally {
+                $sha.Dispose()
+            }
+            $embeddedHash | Should -Be $expectedHash
+        }
+    }
+
+    It "enforces strict negative invariant when hardware bypass is unchecked" {
+        $contentRoot = Join-Path ([IO.Path]::GetTempPath()) "WinUtilIsoNoBypass_$([guid]::NewGuid())"
+        try {
+            New-Item -Path $contentRoot -ItemType Directory -Force | Out-Null
+            . $script:isoScriptPath
+            Invoke-WinUtilISOScript -ISOContentsDir $contentRoot `
+                -AutoUnattendXml (Get-Content -Path $script:autoUnattendPath -Raw) `
+                -BypassHardwareRequirements $false `
+                -InstallEditionId 'Professional'
+
+            $xmlText = (Get-Content -LiteralPath (Join-Path $contentRoot 'autounattend.xml') -Raw) -replace '<!--[\s\S]*?-->', ''
+            $xmlText | Should -Not -Match 'LabConfig'
+            $xmlText | Should -Not -Match 'BypassTPMCheck'
+            $xmlText | Should -Not -Match 'BypassSecureBootCheck'
+            $xmlText | Should -Not -Match 'BypassRAMCheck'
+            $xmlText | Should -Not -Match 'BypassCPUCheck'
+            $xmlText | Should -Not -Match 'BypassStorageCheck'
+            $xmlText | Should -Not -Match 'AllowUpgradesWithUnsupportedTPMOrCPU'
+
+            foreach ($scriptName in @('Specialize.ps1', 'WinUtil-PostInstall.ps1', 'FirstLogon.ps1')) {
+                $staged = Join-Path $contentRoot "sources\`$OEM`$\`$`$\Setup\Scripts\$scriptName"
+                Test-Path -LiteralPath $staged | Should -BeTrue
+                $stagedText = Get-Content -LiteralPath $staged -Raw
+                $stagedText | Should -Not -Match 'LabConfig|BypassTPMCheck|BypassSecureBootCheck|BypassRAMCheck|BypassCPUCheck|BypassStorageCheck|AllowUpgradesWithUnsupportedTPMOrCPU'
+                $tokens = $null
+                $errs = $null
+                $null = [System.Management.Automation.Language.Parser]::ParseFile($staged, [ref]$tokens, [ref]$errs)
+                $errs.Count | Should -Be 0
+            }
+        } finally {
+            Remove-Item -LiteralPath $contentRoot -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    It "emits all 5 LabConfig bypass keys and MoSetup key when hardware bypass is checked" {
+        $contentRoot = Join-Path ([IO.Path]::GetTempPath()) "WinUtilIsoWithBypass_$([guid]::NewGuid())"
+        try {
+            New-Item -Path $contentRoot -ItemType Directory -Force | Out-Null
+            . $script:isoScriptPath
+            Invoke-WinUtilISOScript -ISOContentsDir $contentRoot `
+                -AutoUnattendXml (Get-Content -Path $script:autoUnattendPath -Raw) `
+                -BypassHardwareRequirements $true `
+                -InstallEditionId 'Professional'
+
+            $xmlText = (Get-Content -LiteralPath (Join-Path $contentRoot 'autounattend.xml') -Raw) -replace '<!--[\s\S]*?-->', ''
+            foreach ($key in @('LabConfig', 'BypassTPMCheck', 'BypassSecureBootCheck', 'BypassRAMCheck', 'BypassCPUCheck', 'BypassStorageCheck', 'AllowUpgradesWithUnsupportedTPMOrCPU')) {
+                $xmlText | Should -Match ([regex]::Escape($key))
+            }
+            $postInstall = Join-Path $contentRoot 'sources\$OEM$\$$\Setup\Scripts\WinUtil-PostInstall.ps1'
+            $tokens = $null
+            $errs = $null
+            $null = [System.Management.Automation.Language.Parser]::ParseFile($postInstall, [ref]$tokens, [ref]$errs)
+            $errs.Count | Should -Be 0
+        } finally {
+            Remove-Item -LiteralPath $contentRoot -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    It "generates valid Edge removal script that preserves EdgeWebView2 and EdgeCore" {
+        $contentRoot = Join-Path ([IO.Path]::GetTempPath()) "WinUtilIsoEdgeRemoval_$([guid]::NewGuid())"
+        try {
+            New-Item -Path $contentRoot -ItemType Directory -Force | Out-Null
+            . $script:isoScriptPath
+            Invoke-WinUtilISOScript -ISOContentsDir $contentRoot `
+                -AutoUnattendXml (Get-Content -Path $script:autoUnattendPath -Raw) `
+                -BypassHardwareRequirements $false `
+                -RemoveEdge $true `
+                -ReplacementBrowser 'None' `
+                -InstallEditionId 'Professional'
+
+            $postInstall = Join-Path $contentRoot 'sources\$OEM$\$$\Setup\Scripts\WinUtil-PostInstall.ps1'
+            $text = Get-Content -LiteralPath $postInstall -Raw
+            $text | Should -Match ([regex]::Escape('EdgeWebView|EdgeCore'))
+            $text | Should -Match ([regex]::Escape('DoNotUpdateToEdgeWithChromium'))
+            $text | Should -Match ([regex]::Escape('LayoutModification.xml'))
+            $text | Should -Match ([regex]::Escape('try {'))
+
+            $tokens = $null
+            $errs = $null
+            $null = [System.Management.Automation.Language.Parser]::ParseFile($postInstall, [ref]$tokens, [ref]$errs)
+            $errs.Count | Should -Be 0
+        } finally {
+            Remove-Item -LiteralPath $contentRoot -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    It "exposes only verified offline browser installers and fails closed on invalid signatures" {
+        . $script:isoScriptPath
+        $catalog = @(Get-WinUtilISOBrowserCatalog)
+        $catalog.Count | Should -BeGreaterThan 0
+        foreach ($b in $catalog) {
+            $b.Architecture | Should -Be 'x64'
+            $b.ExpectedPublisherCN | Should -Not -BeNullOrEmpty
+            $b.MinSizeBytes | Should -BeGreaterOrEqual 20MB
+            $b.Url | Should -Match '^https://'
+        }
+
+        $fakeFile = Join-Path ([IO.Path]::GetTempPath()) "WinUtilFakeBrowser_$([guid]::NewGuid()).exe"
+        try {
+            Set-Content -LiteralPath $fakeFile -Value 'unsigned-payload' -Encoding ASCII
+            $res = Test-WinUtilAuthenticodePublisher -FilePath $fakeFile -ExpectedPublisherCN 'Mozilla Corporation'
+            $res.IsValid | Should -BeFalse
+        } finally {
+            Remove-Item -LiteralPath $fakeFile -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    It "routes unchecked driver injection through Fast Overlay mode without copying full ISO" {
+        $script:modifyFunction | Should -Match ([regex]::Escape('$fastOverlay = -not $InjectDrivers'))
+        $script:modifyFunction | Should -Match ([regex]::Escape('Join-Path $workDir "overlay"'))
+        $script:modifyFunction | Should -Match ([regex]::Escape('Save-WinUtilISOOverlayManifest'))
+        $script:exportFunction | Should -Match ([regex]::Escape('Fast Overlay mode detected'))
+    }
+
+    It "enforces multi-disk non-auto-select and TOCTOU disk fingerprint abort" {
+        $usbContent = Get-Content -Path $script:isoUsbWorkflowPath -Raw
+        $usbContent | Should -Match ([regex]::Escape('Select a USB drive...'))
+        $usbContent | Should -Match ([regex]::Escape('Test-WinUtilDiskFingerprintMatch'))
+        $usbContent | Should -Match ([regex]::Escape('Target disk changed after confirmation'))
+
+        . $script:isoUsbWorkflowPath
+        $before = [pscustomobject]@{
+            DiskNumber          = 2
+            UniqueId            = 'USB-UID-1'
+            SerialNumber        = 'ABC123'
+            Model               = 'SanDisk'
+            Size                = 32000000000
+            BusType             = 'USB'
+            IsBoot              = $false
+            IsSystem            = $false
+            PartitionLayoutHash = 'hash1'
+        }
+        $same = $before.PSObject.Copy()
+        (Test-WinUtilDiskFingerprintMatch -Before $before -After $same).IsMatch | Should -BeTrue
+
+        $changed = $before.PSObject.Copy()
+        $changed.SerialNumber = 'DIFFERENT'
+        $mismatch = Test-WinUtilDiskFingerprintMatch -Before $before -After $changed
+        $mismatch.IsMatch | Should -BeFalse
+        ($mismatch.Mismatches -join ';') | Should -Match 'SerialNumber'
     }
 
     It "maps Windows edition names to setup edition IDs" {

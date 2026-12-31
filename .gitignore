@@ -17,3 +17,12 @@ __pycache__/
 .vscode/
 .vs/
 .idea/
+
+# fork local/build artifacts and third-party binaries
+res/uefi-ntfs.img
+*.iso
+*.log
+*.tmp
+spec.local.md
+.env
+*.bak

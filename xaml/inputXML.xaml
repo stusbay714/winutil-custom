@@ -2184,6 +2184,40 @@
                                                       IsChecked="False"
                                                       Cursor="Hand"
                                                       ToolTip="Injects boot-storage drivers for Setup and adds exported drivers to the selected install.wim edition individually, skipping incompatible packages."/>
+                                            <CheckBox Name="WPFWin11ISOBypassHardware"
+                                                      Content="Bypass TPM 2.0, Secure Boot, CPU, RAM and storage checks"
+                                                      FontSize="{DynamicResource FontSize}"
+                                                      Foreground="{DynamicResource MainForegroundColor}"
+                                                      IsChecked="False"
+                                                      Margin="0,8,0,0"
+                                                      Cursor="Hand"
+                                                      ToolTip="Opt-in: adds LabConfig bypass entries for Windows 11 hardware requirement checks. Leave unchecked to preserve standard Windows 11 requirements."/>
+                                            <CheckBox Name="WPFWin11ISORemoveEdge"
+                                                      Content="Remove Microsoft Edge (preserves EdgeWebView2 &amp; EdgeCore)"
+                                                      FontSize="{DynamicResource FontSize}"
+                                                      Foreground="{DynamicResource MainForegroundColor}"
+                                                      IsChecked="False"
+                                                      Margin="0,8,0,0"
+                                                      Cursor="Hand"
+                                                      ToolTip="Best-effort Edge removal during first logon while preserving EdgeWebView2 and EdgeCore."/>
+                                            <TextBlock Style="{StaticResource Win11StepLabel}"
+                                                       Margin="0,12,0,4"
+                                                       Text="Install replacement browser:"/>
+                                            <ComboBox Name="WPFWin11ISOBrowserComboBox"
+                                                      AutomationProperties.Name="Replacement browser"
+                                                      FontSize="{DynamicResource FontSize}"
+                                                      Foreground="{DynamicResource MainForegroundColor}"
+                                                      Background="{DynamicResource MainBackgroundColor}"
+                                                      HorizontalAlignment="Stretch"
+                                                      Height="34"
+                                                      Margin="0,0,0,4"/>
+                                            <TextBlock Name="WPFWin11ISOEdgeWarning"
+                                                       Visibility="Collapsed"
+                                                       TextWrapping="Wrap"
+                                                       Foreground="OrangeRed"
+                                                       Margin="0,6,0,0"
+                                                       FontSize="{DynamicResource FontSize}"
+                                                       Text="Warning: Removing Microsoft Edge with no replacement browser selected will leave Windows without a preinstalled web browser."/>
                                         </StackPanel>
                                     </Border>
 
@@ -2199,10 +2233,20 @@
                                                 <TextBlock Style="{StaticResource Win11StepBody}" Margin="0"
                                                            Text="Removes the preinstalled apps and the OneDrive setup"/>
                                             </StackPanel>
-                                            <StackPanel Style="{StaticResource Win11SummaryRow}">
+                                            <StackPanel Name="WPFWin11ISOSummaryBypassRow" Style="{StaticResource Win11SummaryRow}" Visibility="Collapsed">
                                                 <TextBlock Text="&#xE950;" Style="{StaticResource Win11SummaryIcon}"/>
                                                 <TextBlock Style="{StaticResource Win11StepBody}" Margin="0"
-                                                           Text="Bypasses the TPM, Secure Boot, CPU, RAM and storage checks"/>
+                                                           Text="Bypasses the TPM 2.0, Secure Boot, CPU, RAM and storage checks"/>
+                                            </StackPanel>
+                                            <StackPanel Name="WPFWin11ISOSummaryEdgeRow" Style="{StaticResource Win11SummaryRow}" Visibility="Collapsed">
+                                                <TextBlock Text="&#xE74D;" Style="{StaticResource Win11SummaryIcon}"/>
+                                                <TextBlock Style="{StaticResource Win11StepBody}" Margin="0"
+                                                           Text="Removes Microsoft Edge (best-effort; preserves EdgeWebView2 &amp; EdgeCore)"/>
+                                            </StackPanel>
+                                            <StackPanel Name="WPFWin11ISOSummaryBrowserRow" Style="{StaticResource Win11SummaryRow}" Visibility="Collapsed">
+                                                <TextBlock Text="&#xE774;" Style="{StaticResource Win11SummaryIcon}"/>
+                                                <TextBlock Name="WPFWin11ISOSummaryBrowserText" Style="{StaticResource Win11StepBody}" Margin="0"
+                                                           Text=""/>
                                             </StackPanel>
                                             <StackPanel Style="{StaticResource Win11SummaryRow}">
                                                 <TextBlock Text="&#xE77B;" Style="{StaticResource Win11SummaryIcon}"/>

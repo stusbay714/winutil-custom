@@ -417,17 +417,23 @@ function Save-WinUtilISOOverlayManifest {
 
 function Resolve-WinUtilISOSourceDrive {
     param(
-        [Parameter(Mandatory)][string]$IsoPath
+        [Parameter(Mandatory)][string]$IsoPath,
+        [ref]$MountedByThisCall = $null
     )
 
     if (-not (Test-Path -LiteralPath $IsoPath)) {
         throw "Source Windows 11 ISO was not found: $IsoPath"
     }
 
+    $mountedHere = $false
+    if ($MountedByThisCall) { $MountedByThisCall.Value = $false }
+
     $diskImage = Get-DiskImage -ImagePath $IsoPath -ErrorAction SilentlyContinue
     if (-not $diskImage -or -not $diskImage.Attached) {
         Write-WinUtilISOLog "Mounting source ISO for streaming: $IsoPath"
         Mount-DiskImage -ImagePath $IsoPath -ErrorAction Stop | Out-Null
+        $mountedHere = $true
+        if ($MountedByThisCall) { $MountedByThisCall.Value = $true }
     }
 
     $letter = $null
@@ -437,6 +443,10 @@ function Resolve-WinUtilISOSourceDrive {
         $letter = (Get-DiskImage -ImagePath $IsoPath | Get-Volume).DriveLetter
     }
     if (-not $letter) {
+        if ($mountedHere) {
+            try { Dismount-DiskImage -ImagePath $IsoPath -ErrorAction SilentlyContinue } catch {}
+            if ($MountedByThisCall) { $MountedByThisCall.Value = $false }
+        }
         throw "Source ISO mounted but no drive letter appeared within 60 seconds: $IsoPath"
     }
     return "${letter}:"
@@ -711,11 +721,9 @@ function Invoke-WinUtilISOCheckExistingWork {
 
     $manifest = Get-WinUtilISOOverlayManifest -WorkDir $existingWorkDir.FullName
     $resumeDir = $null
-    if ($manifest -and $manifest.FastOverlay -and $manifest.OverlayDir -and (Test-Path -LiteralPath $manifest.OverlayDir)) {
+    if ($manifest -and $manifest.FastOverlay -and $manifest.OverlayDir -and (Test-Path -LiteralPath $manifest.OverlayDir) -and $manifest.SourceIsoPath -and (Test-Path -LiteralPath $manifest.SourceIsoPath)) {
         $resumeDir = $manifest.OverlayDir
-        if ($manifest.SourceIsoPath) {
-            $sync["Win11ISOImagePath"] = [string]$manifest.SourceIsoPath
-        }
+        $sync["Win11ISOImagePath"] = [string]$manifest.SourceIsoPath
     } else {
         $isoContents = Join-Path $existingWorkDir.FullName "iso_contents"
         if (Test-Path -LiteralPath $isoContents) {

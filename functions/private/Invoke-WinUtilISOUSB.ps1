@@ -56,6 +56,41 @@ function Assert-WinUtilUSBDiskCapacity {
     }
 }
 
+function Select-WinUtilUSBPartitions {
+    <#
+    .SYNOPSIS
+        Selects the NTFS data partition and 1 MiB UEFI:NTFS partition by size and role rather than position.
+    #>
+    param(
+        [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Partitions,
+        [int64]$ExpectedUefiSizeBytes = 1048576
+    )
+
+    $msrGuid = "{e3c9e316-0b5c-4db8-817d-f92df000b952}"
+    $minNtfsBytes = [int64]64 * 1048576
+
+    $uefiMatches = @($Partitions | Where-Object { [int64]$_.Size -eq $ExpectedUefiSizeBytes })
+    if ($uefiMatches.Count -ne 1) {
+        throw "Expected exactly 1 UEFI:NTFS partition of $ExpectedUefiSizeBytes bytes, found $($uefiMatches.Count)."
+    }
+    $uefiPart = $uefiMatches[0]
+
+    $ntfsMatches = @($Partitions | Where-Object {
+        $_.PartitionNumber -ne $uefiPart.PartitionNumber -and
+        ([string]$_.GptType).ToLowerInvariant() -ne $msrGuid -and
+        ([string]$_.Type) -ne "Reserved" -and
+        [int64]$_.Size -ge $minNtfsBytes
+    })
+    if ($ntfsMatches.Count -ne 1) {
+        throw "Expected exactly 1 NTFS data partition (>= 64 MiB, excluding MSR/Reserved), found $($ntfsMatches.Count)."
+    }
+
+    return [pscustomobject]@{
+        NtfsPartition = $ntfsMatches[0]
+        UefiPartition = $uefiPart
+    }
+}
+
 function Get-WinUtilUefiNtfsImageBytes {
     <#
     .SYNOPSIS
@@ -468,6 +503,8 @@ function Invoke-WinUtilISOWriteUSB {
         $constants = Get-WinUtilISOConstants
         $stage = "Init"
         $diskWiped = $false
+        $mountedIsoByThisRun = [ref]$false
+        $mountedIsoPath = $null
         $tempFiles = [System.Collections.Generic.List[string]]::new()
 
         try {
@@ -483,7 +520,8 @@ function Invoke-WinUtilISOWriteUSB {
             $overlayDir = $null
             if ($fastOverlay) {
                 $stage = "ISO_Mounted"
-                $streamSource = Resolve-WinUtilISOSourceDrive -IsoPath ([string]$manifest.SourceIsoPath)
+                $mountedIsoPath = [string]$manifest.SourceIsoPath
+                $streamSource = Resolve-WinUtilISOSourceDrive -IsoPath $mountedIsoPath -MountedByThisCall $mountedIsoByThisRun
                 $overlayDir = [string]$manifest.OverlayDir
                 if (-not (Test-Path -LiteralPath $overlayDir)) {
                     throw "Overlay directory not found: $overlayDir"
@@ -571,11 +609,9 @@ function Invoke-WinUtilISOWriteUSB {
             Start-Sleep -Seconds 3
             Update-Disk -Number $DiskNumber
             $partitions = @(Get-Partition -DiskNumber $DiskNumber | Sort-Object PartitionNumber)
-            if ($partitions.Count -lt 2) {
-                throw "Expected 2 partitions on Disk $DiskNumber, found $($partitions.Count)."
-            }
-            $ntfsPart = $partitions[0]
-            $uefiPart = $partitions[1]
+            $selectedParts = Select-WinUtilUSBPartitions -Partitions $partitions -ExpectedUefiSizeBytes $constants.UefiNtfsImageSize
+            $ntfsPart = $selectedParts.NtfsPartition
+            $uefiPart = $selectedParts.UefiPartition
             $part2Offset = [int64]$uefiPart.Offset
             $part2ActualSize = [int64]$uefiPart.Size
             if ($part2ActualSize -ne $constants.UefiNtfsImageSize) {
@@ -764,6 +800,17 @@ function Invoke-WinUtilISOWriteUSB {
             Show-WinUtilMessage -Message "USB write failed at stage '$stage':`n`n$_" -Title "USB Write Error" -Button "OK" -Icon "Error" | Out-Null
             throw
         } finally {
+            if ($mountedIsoByThisRun.Value -and $mountedIsoPath) {
+                try {
+                    $isoImg = Get-DiskImage -ImagePath $mountedIsoPath -ErrorAction SilentlyContinue
+                    if ($isoImg -and $isoImg.Attached) {
+                        Write-WinUtilISOLog "Dismounting source ISO mounted by this run: $mountedIsoPath"
+                        Dismount-DiskImage -ImagePath $mountedIsoPath -ErrorAction Stop
+                    }
+                } catch {
+                    Write-WinUtilISOLog -Level "WARN" -Message "Could not dismount streamed source ISO '$mountedIsoPath': $_"
+                }
+            }
             foreach ($tf in $tempFiles) {
                 if ($tf -and (Test-Path -LiteralPath $tf)) {
                     Remove-Item -LiteralPath $tf -Force -ErrorAction SilentlyContinue

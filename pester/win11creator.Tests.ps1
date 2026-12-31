@@ -501,16 +501,17 @@ Describe "Win11 Creator setup media" {
         . $script:isoScriptPath
         $allowed = @('download.example.com', 'cdn.example.com')
 
-        $hopIdx = 0
+        $visitedHops = [System.Collections.Generic.List[string]]::new()
         $validFinal = Resolve-WinUtilAllowedRedirectUrl -StartUrl 'https://download.example.com/start' -AllowedHosts $allowed -SendRequest {
             param($url)
-            $script:hopIdx++
+            $visitedHops.Add($url)
             if ($url -eq 'https://download.example.com/start') {
                 return [pscustomobject]@{ StatusCode = 302; Location = 'https://cdn.example.com/file.exe' }
             }
             return [pscustomobject]@{ StatusCode = 200; Location = '' }
         }
         $validFinal | Should -Be 'https://cdn.example.com/file.exe'
+        $visitedHops.Count | Should -Be 2
 
         {
             Resolve-WinUtilAllowedRedirectUrl -StartUrl 'https://download.example.com/start' -AllowedHosts $allowed -SendRequest {
@@ -554,6 +555,89 @@ Describe "Win11 Creator setup media" {
 
         $isoScriptText = Get-Content -LiteralPath $script:isoScriptPath -Raw
         $isoScriptText | Should -Match ([regex]::Escape('-bor [Net.SecurityProtocolType]::Tls12'))
+    }
+
+    It "selects NTFS and 1 MiB UEFI:NTFS partitions by size and role even with an extra MSR partition" {
+        . $script:isoUsbWorkflowPath
+        $mockPartitions = @(
+            [pscustomobject]@{ PartitionNumber = 1; Size = [int64]16MB;   GptType = '{e3c9e316-0b5c-4db8-817d-f92df000b952}'; Type = 'Reserved'; Offset = [int64]17408 },
+            [pscustomobject]@{ PartitionNumber = 2; Size = [int64]14GB;   GptType = '{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}'; Type = 'Basic';    Offset = [int64]17MB },
+            [pscustomobject]@{ PartitionNumber = 3; Size = [int64]1MB;    GptType = '{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}'; Type = 'Basic';    Offset = [int64]14GB }
+        )
+
+        $selected = Select-WinUtilUSBPartitions -Partitions $mockPartitions -ExpectedUefiSizeBytes 1048576
+        $selected.NtfsPartition.PartitionNumber | Should -Be 2
+        $selected.UefiPartition.PartitionNumber | Should -Be 3
+
+        $missingUefi = @($mockPartitions[0], $mockPartitions[1])
+        { Select-WinUtilUSBPartitions -Partitions $missingUefi -ExpectedUefiSizeBytes 1048576 } | Should -Throw '*UEFI:NTFS*'
+
+        $dupUefi = @(
+            $mockPartitions[1],
+            $mockPartitions[2],
+            [pscustomobject]@{ PartitionNumber = 4; Size = [int64]1MB; GptType = '{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}'; Type = 'Basic'; Offset = [int64]15GB }
+        )
+        { Select-WinUtilUSBPartitions -Partitions $dupUefi -ExpectedUefiSizeBytes 1048576 } | Should -Throw '*UEFI:NTFS*'
+    }
+
+    It "rejects stale or missing SourceIsoPath when resuming Fast Overlay work" {
+        $script:checkExistingWorkFunction | Should -Match ([regex]::Escape('$manifest.SourceIsoPath -and (Test-Path -LiteralPath $manifest.SourceIsoPath)'))
+
+        $fakeTemp = Join-Path ([IO.Path]::GetTempPath()) "WinUtilResumeTest_$([guid]::NewGuid().ToString('N').Substring(0,8))"
+        $fakeWork = Join-Path $fakeTemp 'WinUtil_Win11ISO_20261231_000000'
+        $fakeOverlay = Join-Path $fakeWork 'overlay'
+        New-Item -Path $fakeOverlay -ItemType Directory -Force | Out-Null
+        $missingIso = Join-Path $fakeTemp 'does_not_exist.iso'
+        $manifestJson = @{ FastOverlay = $true; OverlayDir = $fakeOverlay; SourceIsoPath = $missingIso } | ConvertTo-Json
+        Set-Content -LiteralPath (Join-Path $fakeWork 'winutil_overlay.json') -Value $manifestJson -Encoding UTF8
+
+        $origTemp = $env:TEMP
+        try {
+            $env:TEMP = $fakeTemp
+            $sync = @{ Win11ISOContentsDir = $null; Win11ISOWorkDir = $null; Win11ISOImagePath = $null; ActiveJob = $false }
+            . ([scriptblock]::Create((Get-WinUtilFunctionText -Path $script:isoWorkflowPath -FunctionName 'Get-WinUtilISOOverlayManifest')))
+            . ([scriptblock]::Create($script:checkExistingWorkFunction))
+            Invoke-WinUtilISOCheckExistingWork
+            $sync['Win11ISOContentsDir'] | Should -BeNullOrEmpty
+        } finally {
+            $env:TEMP = $origTemp
+            Remove-Item -LiteralPath $fakeTemp -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    It "dismounts streamed ISO only when newly mounted by the USB write run" {
+        . ([scriptblock]::Create((Get-WinUtilFunctionText -Path $script:isoWorkflowPath -FunctionName 'Resolve-WinUtilISOSourceDrive')))
+        function Write-WinUtilISOLog { param($Message, $Level) }
+
+        $dummyIso = Join-Path ([IO.Path]::GetTempPath()) "WinUtilMountTest_$([guid]::NewGuid().ToString('N').Substring(0,8)).iso"
+        Set-Content -LiteralPath $dummyIso -Value 'iso' -Encoding ASCII
+        try {
+            $script:mockAttached = $true
+            $script:mockLetter = 'E'
+            function Get-DiskImage { param($ImagePath, $ErrorAction) [pscustomobject]@{ Attached = $script:mockAttached } }
+            function Mount-DiskImage { param($ImagePath, $ErrorAction) $script:mockAttached = $true }
+            function Get-Volume { process { [pscustomobject]@{ DriveLetter = $script:mockLetter } } }
+
+            # Case 1: Already attached -> MountedByThisCall stays $false
+            $mountedFlag1 = [ref]$true
+            $drv1 = Resolve-WinUtilISOSourceDrive -IsoPath $dummyIso -MountedByThisCall $mountedFlag1
+            $drv1 | Should -Be 'E:'
+            $mountedFlag1.Value | Should -BeFalse
+
+            # Case 2: Not attached -> Mounts ISO and sets MountedByThisCall to $true
+            $script:mockAttached = $false
+            $script:mockLetter = 'F'
+            $mountedFlag2 = [ref]$false
+            $drv2 = Resolve-WinUtilISOSourceDrive -IsoPath $dummyIso -MountedByThisCall $mountedFlag2
+            $drv2 | Should -Be 'F:'
+            $mountedFlag2.Value | Should -BeTrue
+        } finally {
+            Remove-Item -LiteralPath $dummyIso -Force -ErrorAction SilentlyContinue
+        }
+
+        $usbText = Get-Content -LiteralPath $script:isoUsbWorkflowPath -Raw
+        $usbText | Should -Match ([regex]::Escape('if ($mountedIsoByThisRun.Value -and $mountedIsoPath)'))
+        $usbText | Should -Match ([regex]::Escape('Dismount-DiskImage -ImagePath $mountedIsoPath'))
     }
 
     It "enforces strict negative invariant when hardware bypass is unchecked" {

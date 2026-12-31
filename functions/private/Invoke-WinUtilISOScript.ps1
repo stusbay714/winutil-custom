@@ -1,40 +1,257 @@
+function Get-WinUtilISOBrowserCatalog {
+    <#
+    .SYNOPSIS
+        Returns the catalog of verified official x64 standalone offline browser installers.
+    #>
+    return @(
+        [pscustomobject]@{
+            Id                  = "Firefox"
+            DisplayName         = "Firefox"
+            Url                 = "https://download.mozilla.org/?product=firefox-msi-latest-ssl&os=win64&lang=en-US"
+            ResolverType        = "Direct"
+            AllowedHosts        = @("download.mozilla.org", "download-installer.cdn.mozilla.net", "archive.mozilla.org")
+            Architecture        = "x64"
+            InstallerType       = "msi"
+            FileName            = "FirefoxSetup.msi"
+            SilentArgs          = '/i "{0}" /qn /norestart'
+            ExpectedPublisherCN = "Mozilla Corporation"
+            MinSizeBytes        = 20MB
+            StartMenuKeyHints   = @("Firefox*")
+        },
+        [pscustomobject]@{
+            Id                  = "Chrome"
+            DisplayName         = "Chrome"
+            Url                 = "https://dl.google.com/dl/chrome/install/googlechromestandaloneenterprise64.msi"
+            ResolverType        = "Direct"
+            AllowedHosts        = @("dl.google.com")
+            Architecture        = "x64"
+            InstallerType       = "msi"
+            FileName            = "ChromeStandalone64.msi"
+            SilentArgs          = '/i "{0}" /qn /norestart'
+            ExpectedPublisherCN = "Google LLC"
+            MinSizeBytes        = 20MB
+            StartMenuKeyHints   = @("Google Chrome", "*Chrome*")
+        },
+        [pscustomobject]@{
+            Id                  = "Brave"
+            DisplayName         = "Brave"
+            Url                 = "https://api.github.com/repos/brave/brave-browser/releases/latest"
+            ResolverType        = "GitHubRelease"
+            AssetNames          = @("BraveBrowserStandaloneSilentSetup.exe", "BraveBrowserStandaloneSetup.exe")
+            AllowedHosts        = @("api.github.com", "github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com")
+            Architecture        = "x64"
+            InstallerType       = "exe"
+            FileName            = "BraveBrowserStandaloneSilentSetup.exe"
+            SilentArgs          = '--silent --install'
+            ExpectedPublisherCN = "Brave Software, Inc."
+            MinSizeBytes        = 20MB
+            StartMenuKeyHints   = @("Brave*", "*Brave*")
+        },
+        [pscustomobject]@{
+            Id                  = "Vivaldi"
+            DisplayName         = "Vivaldi"
+            Url                 = "https://vivaldi.com/download/"
+            ResolverType        = "VivaldiDownloadPage"
+            AllowedHosts        = @("vivaldi.com", "downloads.vivaldi.com")
+            Architecture        = "x64"
+            InstallerType       = "exe"
+            FileName            = "Vivaldi.x64.exe"
+            SilentArgs          = '--vivaldi-silent --vivaldi-install-dir="C:\Program Files\Vivaldi" --do-not-launch-chrome'
+            ExpectedPublisherCN = "Vivaldi Technologies AS"
+            MinSizeBytes        = 20MB
+            StartMenuKeyHints   = @("Vivaldi*")
+        },
+        [pscustomobject]@{
+            Id                  = "Zen Browser"
+            DisplayName         = "Zen Browser"
+            Url                 = "https://api.github.com/repos/zen-browser/desktop/releases/latest"
+            ResolverType        = "GitHubRelease"
+            AssetNames          = @("zen.installer.exe")
+            AllowedHosts        = @("api.github.com", "github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com")
+            Architecture        = "x64"
+            InstallerType       = "exe"
+            FileName            = "zen.installer.exe"
+            SilentArgs          = '/S'
+            ExpectedPublisherCN = "Open Source Developer Oscar Gonzalez Moreno"
+            MinSizeBytes        = 20MB
+            StartMenuKeyHints   = @("Zen*", "*Zen*")
+        }
+    )
+}
+
+function Test-WinUtilAuthenticodePublisher {
+    <#
+    .SYNOPSIS
+        Verifies a downloaded installer has a Valid Authenticode signature matching the expected CN.
+    #>
+    param (
+        [Parameter(Mandatory)][string]$FilePath,
+        [Parameter(Mandatory)][string]$ExpectedPublisherCN
+    )
+
+    if (-not (Test-Path -LiteralPath $FilePath)) {
+        return [pscustomobject]@{
+            IsValid     = $false
+            Status      = "FileNotFound"
+            PublisherCN = ""
+            Reason      = "File does not exist: $FilePath"
+        }
+    }
+
+    $sig = Get-AuthenticodeSignature -LiteralPath $FilePath
+    $subject = if ($sig.SignerCertificate) { [string]$sig.SignerCertificate.Subject } else { "" }
+    $cn = ""
+    if ($subject -match 'CN=(?:"([^"]+)"|([^,]+))') {
+        $cn = if ($Matches[1]) { $Matches[1].Trim() } else { $Matches[2].Trim() }
+    }
+
+    $statusText = [string]$sig.Status
+    if ($sig.Status -ne [System.Management.Automation.SignatureStatus]::Valid) {
+        return [pscustomobject]@{
+            IsValid     = $false
+            Status      = $statusText
+            PublisherCN = $cn
+            Reason      = "Authenticode signature status is '$statusText' (expected 'Valid')."
+        }
+    }
+
+    if (-not [string]::Equals($cn, $ExpectedPublisherCN, [System.StringComparison]::Ordinal)) {
+        return [pscustomobject]@{
+            IsValid     = $false
+            Status      = $statusText
+            PublisherCN = $cn
+            Reason      = "Signer CN '$cn' does not match expected publisher '$ExpectedPublisherCN'."
+        }
+    }
+
+    return [pscustomobject]@{
+        IsValid     = $true
+        Status      = $statusText
+        PublisherCN = $cn
+        Reason      = ""
+    }
+}
+
+function Resolve-WinUtilISOBrowserUrl {
+    param (
+        [Parameter(Mandatory)][pscustomobject]$Browser
+    )
+
+    $headers = @{ "User-Agent" = "WinUtil-Win11Creator/1.0" }
+    switch ($Browser.ResolverType) {
+        "Direct" {
+            return $Browser.Url
+        }
+        "GitHubRelease" {
+            $release = Invoke-RestMethod -Uri $Browser.Url -Headers $headers -TimeoutSec 30 -ErrorAction Stop
+            foreach ($assetName in @($Browser.AssetNames)) {
+                $asset = @($release.assets) | Where-Object { $_.name -eq $assetName } | Select-Object -First 1
+                if ($asset -and $asset.browser_download_url) {
+                    return [string]$asset.browser_download_url
+                }
+            }
+            throw "Could not locate official standalone x64 asset ($($Browser.AssetNames -join ', ')) in latest release for $($Browser.DisplayName)."
+        }
+        "VivaldiDownloadPage" {
+            $page = (Invoke-WebRequest -Uri $Browser.Url -UseBasicParsing -Headers $headers -TimeoutSec 30 -ErrorAction Stop).Content
+            if ($page -match 'https://downloads\.vivaldi\.com/stable/Vivaldi\.[0-9\.]+\.x64\.exe') {
+                return [string]$Matches[0]
+            }
+            throw "Could not resolve latest stable Vivaldi x64 standalone installer URL."
+        }
+        default {
+            throw "Unsupported browser resolver type: $($Browser.ResolverType)"
+        }
+    }
+}
+
+function Save-WinUtilISOBrowserInstaller {
+    <#
+    .SYNOPSIS
+        Downloads and fail-closed verifies a replacement browser offline installer into $OEM$.
+    #>
+    param (
+        [Parameter(Mandatory)][string]$ContentRoot,
+        [Parameter(Mandatory)][string]$BrowserId,
+        [scriptblock]$Logger = { param($m) Write-Output $m }
+    )
+
+    $browser = Get-WinUtilISOBrowserCatalog | Where-Object { $_.Id -eq $BrowserId -or $_.DisplayName -eq $BrowserId } | Select-Object -First 1
+    if (-not $browser) {
+        throw "Unsupported or unverified replacement browser: '$BrowserId'."
+    }
+
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    $downloadUrl = Resolve-WinUtilISOBrowserUrl -Browser $browser
+    $uri = [uri]$downloadUrl
+    if ($uri.Scheme -ne "https") {
+        throw "Refusing non-HTTPS browser installer URL for $($browser.DisplayName): $downloadUrl"
+    }
+    if (@($browser.AllowedHosts) -notcontains $uri.Host.ToLowerInvariant()) {
+        throw "Refusing untrusted host '$($uri.Host)' for $($browser.DisplayName)."
+    }
+
+    $browsersDir = Join-Path $ContentRoot 'sources\$OEM$\$$\Setup\Scripts\Browsers'
+    New-Item -Path $browsersDir -ItemType Directory -Force | Out-Null
+    $targetPath = Join-Path $browsersDir $browser.FileName
+
+    & $Logger "Downloading verified offline installer for $($browser.DisplayName) from $downloadUrl..."
+    try {
+        $headers = @{ "User-Agent" = "WinUtil-Win11Creator/1.0" }
+        Invoke-WebRequest -Uri $downloadUrl -OutFile $targetPath -UseBasicParsing -Headers $headers -MaximumRedirection 10 -TimeoutSec 300 -ErrorAction Stop
+
+        if (-not (Test-Path -LiteralPath $targetPath)) {
+            throw "Downloaded installer file is missing: $targetPath"
+        }
+
+        $fileInfo = Get-Item -LiteralPath $targetPath
+        if ($fileInfo.Length -le 0) {
+            throw "Downloaded installer file is empty (0 bytes)."
+        }
+        if ($fileInfo.Length -lt $browser.MinSizeBytes) {
+            throw "Downloaded installer is unexpectedly small ($($fileInfo.Length) bytes); expected a standalone offline installer (>= $($browser.MinSizeBytes) bytes)."
+        }
+
+        $verification = Test-WinUtilAuthenticodePublisher -FilePath $targetPath -ExpectedPublisherCN $browser.ExpectedPublisherCN
+        if (-not $verification.IsValid) {
+            throw "Authenticode verification failed for $($browser.DisplayName): $($verification.Reason)"
+        }
+
+        & $Logger "Verified $($browser.DisplayName) installer ($([math]::Round($fileInfo.Length / 1MB, 2)) MB, Signature: Valid, Publisher CN: $($verification.PublisherCN))."
+        return [pscustomobject]@{
+            Browser = $browser
+            Path    = $targetPath
+            Bytes   = $fileInfo.Length
+            CN      = $verification.PublisherCN
+        }
+    } catch {
+        if (Test-Path -LiteralPath $targetPath) {
+            Remove-Item -LiteralPath $targetPath -Force -ErrorAction SilentlyContinue
+        }
+        throw
+    }
+}
+
 function Invoke-WinUtilISOScript {
     <#
     .SYNOPSIS
-        Prepares copied Windows setup media without modifying its install image.
+        Prepares Windows setup media without modifying its install image unless drivers are injected.
 
     .DESCRIPTION
         Stages WinUtil's AppX removal, registry tweaks, and scheduled-task cleanup
-        in the answer file for first logon, writes sources\ei.cfg for the selected
-        edition, and optionally adds current-system drivers to boot.wim index 2 and
-        one install.wim index.
-
-    .PARAMETER ISOContentsDir
-        Root directory of the copied ISO contents.
-
-    .PARAMETER AutoUnattendXml
-        Full XML content for autounattend.xml.
-
-    .PARAMETER InstallEditionId
-        Windows setup EditionID for sources\ei.cfg, for example Professional or Core.
-
-    .PARAMETER InstallImagePath
-        Copied install.wim to service when current-system driver injection is enabled.
-
-    .PARAMETER InstallImageIndex
-        Selected edition index in install.wim.
-
-    .PARAMETER Log
-        Optional ScriptBlock for progress/status logging. Receives a single [string] argument.
-
-    .PARAMETER DriversInjected
-        Optional [ref] set to $true only if driver injection actually mounted and committed
-        install.wim; stays $false if injection was skipped or no package was added successfully.
+        in the answer file for first logon, optionally strips hardware requirement
+        bypass entries when disabled, optionally stages best-effort Edge removal and
+        a verified offline replacement browser installer, writes sources\ei.cfg for
+        the selected edition, and optionally adds current-system drivers to boot.wim
+        index 2 and one install.wim index.
     #>
     param (
         [Parameter(Mandatory)][string]$ISOContentsDir,
         [string]$AutoUnattendXml = "",
         [bool]$InjectCurrentSystemDrivers = $false,
+        [bool]$BypassHardwareRequirements = $false,
+        [bool]$RemoveEdge = $false,
+        [string]$ReplacementBrowser = "None",
         [string]$InstallEditionId = "",
         [string]$InstallImagePath = "",
         [int]$InstallImageIndex = 1,
@@ -495,6 +712,9 @@ Retail
         param (
             [Parameter(Mandatory)][string]$XmlContent,
             [Parameter(Mandatory)][int]$InstallImageIndex,
+            [bool]$BypassHardwareRequirements = $false,
+            [bool]$RemoveEdge = $false,
+            [pscustomobject]$BrowserInfo = $null,
             [scriptblock]$Logger
         )
 
@@ -509,6 +729,174 @@ Retail
         )
 
         $appxList = ($appxPackages | ForEach-Object { "    '$_'" }) -join "`r`n"
+
+        $hardwareBypassBlock = if ($BypassHardwareRequirements) {
+@"
+    Set-WinUtilRegistryValue 'HKLM\SYSTEM\Setup\LabConfig' 'BypassCPUCheck' 'REG_DWORD' '1'
+    Set-WinUtilRegistryValue 'HKLM\SYSTEM\Setup\LabConfig' 'BypassRAMCheck' 'REG_DWORD' '1'
+    Set-WinUtilRegistryValue 'HKLM\SYSTEM\Setup\LabConfig' 'BypassSecureBootCheck' 'REG_DWORD' '1'
+    Set-WinUtilRegistryValue 'HKLM\SYSTEM\Setup\LabConfig' 'BypassStorageCheck' 'REG_DWORD' '1'
+    Set-WinUtilRegistryValue 'HKLM\SYSTEM\Setup\LabConfig' 'BypassTPMCheck' 'REG_DWORD' '1'
+    Set-WinUtilRegistryValue 'HKLM\SYSTEM\Setup\MoSetup' 'AllowUpgradesWithUnsupportedTPMOrCPU' 'REG_DWORD' '1'
+"@
+        } else {
+            ""
+        }
+
+        $edgeRemovalBlock = if ($RemoveEdge) {
+@'
+    Write-Host 'WinUtil: Attempting best-effort Microsoft Edge removal (preserving EdgeWebView2 & EdgeCore)...'
+    try {
+        New-Item -Path 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdateDev' -Force -ErrorAction SilentlyContinue | Out-Null
+        Set-ItemProperty -Path 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdateDev' -Name 'AllowUninstall' -Value 1 -Type DWord -Force -ErrorAction SilentlyContinue
+        foreach ($uninstallKey in @(
+            'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Microsoft Edge',
+            'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Microsoft Edge'
+        )) {
+            if (Test-Path -LiteralPath $uninstallKey) {
+                Remove-ItemProperty -LiteralPath $uninstallKey -Name 'NoRemove' -ErrorAction SilentlyContinue
+            }
+        }
+
+        $edgeRoots = @(
+            (Join-Path $env:ProgramFiles 'Microsoft\Edge\Application'),
+            (Join-Path ${env:ProgramFiles(x86)} 'Microsoft\Edge\Application')
+        )
+        foreach ($edgeRoot in $edgeRoots) {
+            if (-not $edgeRoot -or -not (Test-Path -LiteralPath $edgeRoot)) { continue }
+            $installers = @(Get-ChildItem -LiteralPath $edgeRoot -Filter 'setup.exe' -Recurse -File -ErrorAction SilentlyContinue |
+                Where-Object {
+                    $_.FullName -match '\\Installer\\setup\.exe$' -and
+                    $_.FullName -notmatch 'EdgeWebView|EdgeCore'
+                })
+            foreach ($installer in $installers) {
+                try {
+                    Start-Process -FilePath $installer.FullName -ArgumentList '--uninstall --system-level --verbose-logging --force-uninstall' -Wait -WindowStyle Hidden -ErrorAction SilentlyContinue
+                } catch {
+                    Write-Host "WinUtil: Warning running Edge uninstaller '$($installer.FullName)': $_"
+                }
+            }
+        }
+
+        Get-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue |
+            Where-Object { $_.DisplayName -eq 'Microsoft.MicrosoftEdge.Stable' } |
+            ForEach-Object { Remove-AppxProvisionedPackage -Online -PackageName $_.PackageName -ErrorAction SilentlyContinue | Out-Null }
+        Get-AppxPackage -AllUsers -Name 'Microsoft.MicrosoftEdge.Stable' -ErrorAction SilentlyContinue |
+            ForEach-Object { Remove-AppxPackage -AllUsers -Package $_.PackageFullName -ErrorAction SilentlyContinue | Out-Null }
+
+        Set-WinUtilRegistryValue 'HKLM\SOFTWARE\Microsoft\EdgeUpdate' 'DoNotUpdateToEdgeWithChromium' 'REG_DWORD' '1'
+        Set-WinUtilRegistryValue 'HKLM\SOFTWARE\Microsoft\EdgeUpdate' 'InstallDefault' 'REG_DWORD' '0'
+        Set-WinUtilRegistryValue 'HKLM\SOFTWARE\Microsoft\EdgeUpdate' 'Install{56EB18F8-B008-4CBD-B6D2-8C97FE7E9062}' 'REG_DWORD' '0'
+
+        foreach ($lnk in @(
+            'C:\Users\Public\Desktop\Microsoft Edge.lnk',
+            (Join-Path $env:USERPROFILE 'Desktop\Microsoft Edge.lnk')
+        )) {
+            if (Test-Path -LiteralPath $lnk) {
+                Remove-Item -LiteralPath $lnk -Force -ErrorAction SilentlyContinue
+            }
+        }
+
+        $shellLayoutDir = 'C:\Users\Default\AppData\Local\Microsoft\Windows\Shell'
+        New-Item -Path $shellLayoutDir -ItemType Directory -Force -ErrorAction SilentlyContinue | Out-Null
+        $cleanLayout = @(
+            '<?xml version="1.0" encoding="utf-8"?>'
+            '<LayoutModificationTemplate'
+            '    xmlns="http://schemas.microsoft.com/Start/2014/LayoutModification"'
+            '    xmlns:defaultlayout="http://schemas.microsoft.com/Start/2014/FullDefaultLayout"'
+            '    xmlns:start="http://schemas.microsoft.com/Start/2014/StartLayout"'
+            '    xmlns:taskbar="http://schemas.microsoft.com/Start/2014/TaskbarLayout"'
+            '    Version="1">'
+            '  <CustomTaskbarLayoutCollection PinListPlacement="Replace">'
+            '    <defaultlayout:TaskbarLayout>'
+            '      <taskbar:TaskbarPinList>'
+            '        <taskbar:DesktopApp DesktopApplicationLinkPath="#leaveempty" />'
+            '      </taskbar:TaskbarPinList>'
+            '    </defaultlayout:TaskbarLayout>'
+            '  </CustomTaskbarLayoutCollection>'
+            '</LayoutModificationTemplate>'
+        ) -join "`r`n"
+        [System.IO.File]::WriteAllText((Join-Path $shellLayoutDir 'LayoutModification.xml'), $cleanLayout, [System.Text.UTF8Encoding]::new($false))
+        Write-Host 'WinUtil: Best-effort Edge removal step completed.'
+    } catch {
+        Write-Host "WinUtil: Warning during Edge removal (non-fatal): $_"
+    }
+'@
+        } else {
+            ""
+        }
+
+        $browserInstallBlock = if ($BrowserInfo) {
+            $bName = $BrowserInfo.DisplayName -replace "'", "''"
+            $bFile = $BrowserInfo.FileName -replace "'", "''"
+            $bType = $BrowserInfo.InstallerType
+            $bArgs = $BrowserInfo.SilentArgs -replace "'", "''"
+            $bHints = (@($BrowserInfo.StartMenuKeyHints) | ForEach-Object { "'$($_ -replace "'", "''")'" }) -join ', '
+@"
+    Write-Host 'WinUtil: Installing offline replacement browser ($bName)...'
+    `$browsersDir = 'C:\Windows\Setup\Scripts\Browsers'
+    `$installerPath = Join-Path `$browsersDir '$bFile'
+    `$appAssocPath = 'C:\Windows\Setup\Scripts\WinUtil-AppAssoc.xml'
+    try {
+        if (Test-Path -LiteralPath `$installerPath) {
+            if ('$bType' -eq 'msi') {
+                `$msiArgs = '$bArgs' -f `$installerPath
+                Start-Process -FilePath 'msiexec.exe' -ArgumentList `$msiArgs -Wait -WindowStyle Hidden -ErrorAction Stop
+            } else {
+                Start-Process -FilePath `$installerPath -ArgumentList '$bArgs' -Wait -WindowStyle Hidden -ErrorAction Stop
+            }
+            Write-Host 'WinUtil: Offline installation of $bName completed.'
+
+            try {
+                `$hints = @($bHints)
+                `$progId = `$null
+                `$clientsKey = 'HKLM:\SOFTWARE\Clients\StartMenuInternet'
+                if (Test-Path -LiteralPath `$clientsKey) {
+                    foreach (`$client in @(Get-ChildItem -LiteralPath `$clientsKey -ErrorAction SilentlyContinue)) {
+                        `$clientName = `$client.PSChildName
+                        `$matched = `$false
+                        foreach (`$hint in `$hints) {
+                            if (`$clientName -like `$hint) { `$matched = `$true; break }
+                        }
+                        if (-not `$matched) { continue }
+                        `$capsKey = Join-Path `$client.PSPath 'Capabilities\URLAssociations'
+                        if (Test-Path -LiteralPath `$capsKey) {
+                            `$httpsProg = (Get-ItemProperty -LiteralPath `$capsKey -Name 'https' -ErrorAction SilentlyContinue).https
+                            if (`$httpsProg) { `$progId = [string]`$httpsProg; break }
+                        }
+                    }
+                }
+                if (`$progId) {
+                    `$assocXml = @(
+                        '<?xml version="1.0" encoding="UTF-8"?>'
+                        '<DefaultAssociations>'
+                        ('  <Association Identifier=".htm" ProgId="{0}" ApplicationName="$bName" />' -f `$progId)
+                        ('  <Association Identifier=".html" ProgId="{0}" ApplicationName="$bName" />' -f `$progId)
+                        ('  <Association Identifier="http" ProgId="{0}" ApplicationName="$bName" />' -f `$progId)
+                        ('  <Association Identifier="https" ProgId="{0}" ApplicationName="$bName" />' -f `$progId)
+                        '</DefaultAssociations>'
+                    ) -join "`r`n"
+                    [System.IO.File]::WriteAllText(`$appAssocPath, `$assocXml, [System.Text.UTF8Encoding]::new(`$false))
+                    & dism.exe /Online /Import-DefaultAppAssociations:"`$appAssocPath" 2>&1 | Out-Null
+                    Write-Host "WinUtil: Imported default browser associations for $bName (`$progId)."
+                }
+            } catch {
+                Write-Host "WinUtil: Warning setting default browser association (non-fatal): `$_"
+            }
+        } else {
+            Write-Host "WinUtil: Warning - staged browser installer not found: `$installerPath"
+        }
+    } catch {
+        Write-Host "WinUtil: Warning installing $bName (non-fatal): `$_"
+    } finally {
+        Remove-Item -LiteralPath `$appAssocPath -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath `$browsersDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+"@
+        } else {
+            ""
+        }
+
         $postInstallScript = @"
 `$ErrorActionPreference = 'Continue'
 `$logPath = 'C:\Windows\Setup\Scripts\WinUtil-PostInstall.log'
@@ -569,12 +957,7 @@ $appxList
     Set-WinUtilRegistryValue 'HKLM\SOFTWARE\Policies\Microsoft\Windows\CloudContent' 'DisableCloudOptimizedContent' 'REG_DWORD' '1'
     Set-WinUtilRegistryValue 'HKLM\SOFTWARE\Microsoft\PolicyManager\current\device\Start' 'ConfigureStartPins' 'REG_SZ' '{"pinnedList": [{}]}'
     Set-WinUtilRegistryValue 'HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\OOBE' 'BypassNRO' 'REG_DWORD' '1'
-    Set-WinUtilRegistryValue 'HKLM\SYSTEM\Setup\LabConfig' 'BypassCPUCheck' 'REG_DWORD' '1'
-    Set-WinUtilRegistryValue 'HKLM\SYSTEM\Setup\LabConfig' 'BypassRAMCheck' 'REG_DWORD' '1'
-    Set-WinUtilRegistryValue 'HKLM\SYSTEM\Setup\LabConfig' 'BypassSecureBootCheck' 'REG_DWORD' '1'
-    Set-WinUtilRegistryValue 'HKLM\SYSTEM\Setup\LabConfig' 'BypassStorageCheck' 'REG_DWORD' '1'
-    Set-WinUtilRegistryValue 'HKLM\SYSTEM\Setup\LabConfig' 'BypassTPMCheck' 'REG_DWORD' '1'
-    Set-WinUtilRegistryValue 'HKLM\SYSTEM\Setup\MoSetup' 'AllowUpgradesWithUnsupportedTPMOrCPU' 'REG_DWORD' '1'
+$hardwareBypassBlock
     Set-WinUtilRegistryValue 'HKLM\SOFTWARE\Policies\Microsoft\PushToInstall' 'DisablePushToInstall' 'REG_DWORD' '1'
     Set-WinUtilRegistryValue 'HKLM\SOFTWARE\Policies\Microsoft\MRT' 'DontOfferThroughWUAU' 'REG_DWORD' '1'
     Set-WinUtilRegistryValue 'HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Orchestrator\UScheduler_Oobe\OutlookUpdate' 'workCompleted' 'REG_DWORD' '1'
@@ -643,6 +1026,8 @@ $appxList
     foreach (`$taskPath in `$taskPaths) { Remove-Item -LiteralPath `$taskPath -Recurse -Force -ErrorAction SilentlyContinue }
 
     Start-Process -FilePath 'C:\Windows\System32\OneDriveSetup.exe' -ArgumentList '/uninstall' -Wait -ErrorAction SilentlyContinue
+$edgeRemovalBlock
+$browserInstallBlock
     Write-Host 'WinUtil: Post-install customization complete.'
 } finally {
     Stop-Transcript -ErrorAction SilentlyContinue
@@ -661,6 +1046,38 @@ $appxList
         $firstLogonFile = $xmlDoc.SelectSingleNode('//sg:File[@path="C:\Windows\Setup\Scripts\FirstLogon.ps1"]', $nsMgr)
         if (-not $setupComponent -or -not $extensions -or -not $firstLogonFile) {
             throw 'autounattend.xml is missing a required Windows Setup, Extensions, or FirstLogon.ps1 node.'
+        }
+
+        if (-not $BypassHardwareRequirements) {
+            # Site 1: windowsPE / Microsoft-Windows-Setup / RunSynchronous LabConfig commands
+            $runSync = $setupComponent.SelectSingleNode('u:RunSynchronous', $nsMgr)
+            if ($runSync) {
+                $bypassCmds = @($runSync.SelectNodes('u:RunSynchronousCommand', $nsMgr) | Where-Object {
+                    $cmdPath = $_.SelectSingleNode('u:Path', $nsMgr)
+                    $cmdPath -and $cmdPath.InnerText -match 'LabConfig|Bypass(?:TPM|SecureBoot|RAM|CPU|Storage)Check'
+                })
+                foreach ($cmd in $bypassCmds) {
+                    [void]$runSync.RemoveChild($cmd)
+                }
+                if ($runSync.SelectNodes('u:RunSynchronousCommand', $nsMgr).Count -eq 0) {
+                    [void]$setupComponent.RemoveChild($runSync)
+                }
+            }
+
+            # Site 2: Specialize.ps1 MoSetup\AllowUpgradesWithUnsupportedTPMOrCPU entry
+            $specializeFile = $xmlDoc.SelectSingleNode('//sg:File[@path="C:\Windows\Setup\Scripts\Specialize.ps1"]', $nsMgr)
+            if ($specializeFile) {
+                $specializeText = $specializeFile.InnerText
+                $specializeText = [regex]::Replace(
+                    $specializeText,
+                    '(?s)\s*\{\s*reg\.exe\s+add\s+"HKLM\\SYSTEM\\Setup\\MoSetup"\s+/v\s+AllowUpgradesWithUnsupportedTPMOrCPU[^\}]*\};\s*',
+                    "`r`n"
+                )
+                $specializeFile.InnerText = $specializeText
+            }
+            $null = & $Logger 'Hardware requirement bypasses disabled: stripped all LabConfig and MoSetup bypass entries.'
+        } else {
+            $null = & $Logger 'Hardware requirement bypasses enabled: retained LabConfig and MoSetup bypass entries.'
         }
 
         $imageInstall = $setupComponent.SelectSingleNode('u:ImageInstall', $nsMgr)
@@ -699,6 +1116,14 @@ $appxList
         [void]$extensions.AppendChild($postInstallFile)
 
         $firstLogonFile.InnerText = "& 'C:\Windows\Setup\Scripts\WinUtil-PostInstall.ps1';`r`n`r`n$($firstLogonFile.InnerText.Trim())"
+
+        # Strict negative invariant verification against generated XML (excluding generator URL comment)
+        if (-not $BypassHardwareRequirements) {
+            $bodyToCheck = $xmlDoc.OuterXml -replace '<!--[\s\S]*?-->', ''
+            if ($bodyToCheck -match 'LabConfig|BypassTPMCheck|BypassSecureBootCheck|BypassRAMCheck|BypassCPUCheck|BypassStorageCheck|AllowUpgradesWithUnsupportedTPMOrCPU') {
+                throw 'Negative invariant violation: hardware bypass registry entry leaked into generated autounattend.xml while BypassHardwareRequirements is disabled.'
+            }
+        }
 
         $null = & $Logger 'Added WinUtil post-install AppX, registry, and scheduled-task customizations to autounattend.xml.'
         return $xmlDoc.OuterXml
@@ -756,7 +1181,19 @@ $appxList
         throw "autounattend.xml content is required to prepare setup media."
     }
 
-    $preparedAutoUnattendXml = Add-WinUtilISOSetupCustomizations -XmlContent $AutoUnattendXml -InstallImageIndex $InstallImageIndex -Logger $Log
+    $stagedBrowser = $null
+    if (-not [string]::IsNullOrWhiteSpace($ReplacementBrowser) -and $ReplacementBrowser -ne "None") {
+        $stagedBrowser = Save-WinUtilISOBrowserInstaller -ContentRoot $ISOContentsDir -BrowserId $ReplacementBrowser -Logger $Log
+    }
+
+    $browserInfo = if ($stagedBrowser) { $stagedBrowser.Browser } else { $null }
+    $preparedAutoUnattendXml = Add-WinUtilISOSetupCustomizations `
+        -XmlContent $AutoUnattendXml `
+        -InstallImageIndex $InstallImageIndex `
+        -BypassHardwareRequirements $BypassHardwareRequirements `
+        -RemoveEdge $RemoveEdge `
+        -BrowserInfo $browserInfo `
+        -Logger $Log
     $unattendPath = Join-Path $ISOContentsDir "autounattend.xml"
     [System.IO.File]::WriteAllText($unattendPath, $preparedAutoUnattendXml, [System.Text.UTF8Encoding]::new($false))
     & $Log "Written autounattend.xml with WinUtil setup customizations to ISO root ($unattendPath)."

@@ -49,6 +49,41 @@ $script += "`$inputXML = @'`r`n$xaml`r`n'@"
 $autounattendXml = Get-Content -Path tools\autounattend.xml -Raw
 $script += "`$WinUtilAutounattendXml = @'`r`n$autounattendXml`r`n'@"
 
+$uefiNtfsPath = "res\uefi-ntfs.img"
+$uefiNtfsUrl = "https://github.com/pbatard/rufus/raw/master/res/uefi/uefi-ntfs.img"
+$uefiNtfsExpectedSize = 1048576
+$uefiNtfsExpectedSha256 = "72683fa1250eeea772d3399277b434d4e55ba8dd0dc926e52d817e701fc2eb9e"
+$uefiNtfsDownloaded = $false
+if (-not (Test-Path -LiteralPath $uefiNtfsPath)) {
+    $uefiNtfsDir = Split-Path -Path $uefiNtfsPath -Parent
+    if ($uefiNtfsDir -and -not (Test-Path -LiteralPath $uefiNtfsDir)) {
+        New-Item -Path $uefiNtfsDir -ItemType Directory -Force | Out-Null
+    }
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    Write-Host "Downloading pinned uefi-ntfs.img from pbatard/rufus..."
+    Invoke-WebRequest -Uri $uefiNtfsUrl -OutFile $uefiNtfsPath -UseBasicParsing -TimeoutSec 60 -ErrorAction Stop
+    $uefiNtfsDownloaded = $true
+}
+$uefiNtfsBytes = [IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $uefiNtfsPath).Path)
+if ($uefiNtfsBytes.Length -ne $uefiNtfsExpectedSize) {
+    if ($uefiNtfsDownloaded) { Remove-Item -LiteralPath $uefiNtfsPath -Force -ErrorAction SilentlyContinue }
+    throw "uefi-ntfs.img size mismatch: expected $uefiNtfsExpectedSize bytes, got $($uefiNtfsBytes.Length)."
+}
+$uefiNtfsSha = [System.Security.Cryptography.SHA256]::Create()
+try {
+    $uefiNtfsHash = ([BitConverter]::ToString($uefiNtfsSha.ComputeHash($uefiNtfsBytes))).Replace("-", "").ToLowerInvariant()
+} finally {
+    $uefiNtfsSha.Dispose()
+}
+if ($uefiNtfsHash -ne $uefiNtfsExpectedSha256) {
+    if ($uefiNtfsDownloaded) { Remove-Item -LiteralPath $uefiNtfsPath -Force -ErrorAction SilentlyContinue }
+    throw "uefi-ntfs.img SHA-256 mismatch: expected $uefiNtfsExpectedSha256, got $uefiNtfsHash."
+}
+$uefiNtfsBase64 = [Convert]::ToBase64String($uefiNtfsBytes)
+$sync.configs["uefiNtfsImgBase64"] = $uefiNtfsBase64
+$script += "`$WinUtilUefiNtfsImgBase64 = @'`r`n$uefiNtfsBase64`r`n'@"
+$script += "`$sync.configs['uefiNtfsImgBase64'] = `$WinUtilUefiNtfsImgBase64"
+
 $script += Get-Content -Path scripts\main.ps1 -Raw
 
 Set-Content -Path winutil.ps1 -Value $script

@@ -546,6 +546,25 @@ Version  : <a href="https://github.com/ChrisTitusTech/winutil/releases/tag/$($sy
         $sync["WPFWin11ISOModifySection"].IsSelected = $true
     })
 
+    Initialize-WinUtilISOBrowserOptions
+    Update-WinUtilISOModifySummary
+
+    $sync["WPFWin11ISOBypassHardware"].Add_Checked({
+        Update-WinUtilISOModifySummary
+    })
+    $sync["WPFWin11ISOBypassHardware"].Add_Unchecked({
+        Update-WinUtilISOModifySummary
+    })
+    $sync["WPFWin11ISORemoveEdge"].Add_Checked({
+        Update-WinUtilISOModifySummary
+    })
+    $sync["WPFWin11ISORemoveEdge"].Add_Unchecked({
+        Update-WinUtilISOModifySummary
+    })
+    $sync["WPFWin11ISOBrowserComboBox"].Add_SelectionChanged({
+        Update-WinUtilISOModifySummary
+    })
+
     $buildClock.Stop()
     Write-WinUtilLog -Level "DEBUG" -Component "UI" -Message "Interface built in $($buildClock.ElapsedMilliseconds) ms, showing the window."
     Write-WinUtilTimingSummary -Scope "UI" -TotalMilliseconds $buildClock.ElapsedMilliseconds

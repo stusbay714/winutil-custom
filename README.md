@@ -1,3 +1,18 @@
+> **Unofficial Fork Notice**
+>
+> This repository is an **unofficial community fork** of [ChrisTitusTech/winutil](https://github.com/ChrisTitusTech/winutil) (based on upstream commit `aae4578`). It is not affiliated with, endorsed by, or supported by Chris Titus Tech. All original upstream licensing (MIT `LICENSE`) remains intact.
+>
+> **Summary of Win11 Creator Changes:**
+> - **Opt-in Hardware Requirement Bypass:** TPM 2.0, Secure Boot, CPU, RAM, and storage bypasses are now controlled by an explicit checkbox (unchecked by default) instead of always-on.
+> - **Best-Effort Edge Removal & Offline Replacement Browser:** Optional Microsoft Edge removal that preserves `EdgeWebView2` and `EdgeCore`, paired with an optional verified x64 standalone offline replacement browser installer (Authenticode `Valid` + expected publisher CN check).
+> - **Fast Overlay Mode & Direct GPT NTFS / `UEFI:NTFS` USB Writer:** Stages a lightweight overlay when driver injection is unchecked (avoiding full 8+ GB temp ISO copies and `DISM /Split-Image`), writes GPT NTFS + raw 1 MiB `UEFI:NTFS` with TOCTOU disk fingerprint re-validation, and performs post-write verification.
+>
+> **Build Asset Note:** `res/uefi-ntfs.img` is **not committed** to this repository. When missing locally, `.\Compile.ps1` downloads the official 1 MiB image from `pbatard/rufus`, verifies exact byte length (`1048576`) and pinned SHA-256 (`72683fa1250eeea772d3399277b434d4e55ba8dd0dc926e52d817e701fc2eb9e`), and fails closed on any mismatch.
+>
+> **Disclaimer:** Running WinUtil requires **Administrator privileges**. The USB writer **permanently erases** the selected USB drive—always verify the disk number, model, capacity, and serial before confirming. Opting into Windows 11 hardware requirement bypasses is solely at your own risk and may affect Windows support or update eligibility.
+
+---
+
 # Chris Titus Tech's Windows Utility
 
 [![Version](https://img.shields.io/github/v/release/ChrisTitusTech/winutil?color=%230567ff&label=Latest%20Release&style=for-the-badge)](https://github.com/ChrisTitusTech/winutil/releases/latest)

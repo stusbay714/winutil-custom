@@ -50,7 +50,7 @@ $autounattendXml = Get-Content -Path tools\autounattend.xml -Raw
 $script += "`$WinUtilAutounattendXml = @'`r`n$autounattendXml`r`n'@"
 
 $uefiNtfsPath = "res\uefi-ntfs.img"
-$uefiNtfsUrl = "https://github.com/pbatard/rufus/raw/master/res/uefi/uefi-ntfs.img"
+$uefiNtfsUrl = "https://raw.githubusercontent.com/pbatard/rufus/2350489fe902bdc71d37f255a7684fe06a0ab2d0/res/uefi/uefi-ntfs.img"
 $uefiNtfsExpectedSize = 1048576
 $uefiNtfsExpectedSha256 = "72683fa1250eeea772d3399277b434d4e55ba8dd0dc926e52d817e701fc2eb9e"
 $uefiNtfsDownloaded = $false
@@ -59,7 +59,7 @@ if (-not (Test-Path -LiteralPath $uefiNtfsPath)) {
     if ($uefiNtfsDir -and -not (Test-Path -LiteralPath $uefiNtfsDir)) {
         New-Item -Path $uefiNtfsDir -ItemType Directory -Force | Out-Null
     }
-    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
     Write-Host "Downloading pinned uefi-ntfs.img from pbatard/rufus..."
     Invoke-WebRequest -Uri $uefiNtfsUrl -OutFile $uefiNtfsPath -UseBasicParsing -TimeoutSec 60 -ErrorAction Stop
     $uefiNtfsDownloaded = $true

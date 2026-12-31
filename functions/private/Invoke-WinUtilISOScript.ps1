@@ -165,6 +165,99 @@ function Resolve-WinUtilISOBrowserUrl {
     }
 }
 
+function Resolve-WinUtilAllowedRedirectUrl {
+    <#
+    .SYNOPSIS
+        Manually resolves HTTP redirects while enforcing HTTPS and AllowedHosts on every hop.
+    #>
+    param (
+        [Parameter(Mandatory)][string]$StartUrl,
+        [Parameter(Mandatory)][string[]]$AllowedHosts,
+        [int]$MaxHops = 10,
+        [int]$TimeoutSeconds = 30,
+        [scriptblock]$SendRequest = $null
+    )
+
+    $allowedLower = @($AllowedHosts | ForEach-Object { ([string]$_).ToLowerInvariant() })
+    $currentUrl = $StartUrl
+
+    for ($hop = 0; $hop -le $MaxHops; $hop++) {
+        $uri = $null
+        try {
+            $uri = [uri]$currentUrl
+        } catch {
+            throw "Invalid URL in redirect chain: '$currentUrl'."
+        }
+
+        if ($uri.Scheme -ne "https") {
+            throw "Refusing non-HTTPS URL (hop $hop): '$currentUrl'."
+        }
+        if ($allowedLower -notcontains $uri.Host.ToLowerInvariant()) {
+            throw "Refusing redirect to disallowed host '$($uri.Host)' (hop $hop): '$currentUrl'."
+        }
+
+        if ($SendRequest) {
+            $respInfo = & $SendRequest $currentUrl
+            $statusCode = [int]$respInfo.StatusCode
+            $location = [string]$respInfo.Location
+        } else {
+            $method = "HEAD"
+            $statusCode = 0
+            $location = ""
+            for ($attempt = 0; $attempt -lt 2; $attempt++) {
+                $req = [System.Net.HttpWebRequest]::Create($currentUrl)
+                $req.Method = $method
+                $req.UserAgent = "WinUtil-Win11Creator/1.0"
+                $req.AllowAutoRedirect = $false
+                $req.Timeout = $TimeoutSeconds * 1000
+                $req.ReadWriteTimeout = $TimeoutSeconds * 1000
+                $resp = $null
+                try {
+                    try {
+                        $resp = $req.GetResponse()
+                    } catch [System.Net.WebException] {
+                        if ($_.Exception.Response) {
+                            $resp = $_.Exception.Response
+                        } else {
+                            throw
+                        }
+                    }
+                    $statusCode = [int]$resp.StatusCode
+                    $location = [string]$resp.Headers["Location"]
+                } finally {
+                    if ($resp) { $resp.Close() }
+                }
+
+                if ($method -eq "HEAD" -and $statusCode -eq 405) {
+                    $method = "GET"
+                    continue
+                }
+                break
+            }
+        }
+
+        if ($statusCode -in 301, 302, 303, 307, 308) {
+            if ([string]::IsNullOrWhiteSpace($location)) {
+                throw "Redirect response ($statusCode) missing Location header at '$currentUrl'."
+            }
+            if ($hop -eq $MaxHops) {
+                throw "Exceeded maximum redirect hops ($MaxHops) while resolving '$StartUrl'."
+            }
+            $nextUri = [uri]::new($uri, $location)
+            $currentUrl = $nextUri.AbsoluteUri
+            continue
+        }
+
+        if ($statusCode -lt 200 -or $statusCode -ge 300) {
+            throw "Unexpected HTTP status $statusCode while resolving '$currentUrl'."
+        }
+
+        return $currentUrl
+    }
+
+    throw "Exceeded maximum redirect hops ($MaxHops) while resolving '$StartUrl'."
+}
+
 function Save-WinUtilISOBrowserInstaller {
     <#
     .SYNOPSIS
@@ -181,24 +274,78 @@ function Save-WinUtilISOBrowserInstaller {
         throw "Unsupported or unverified replacement browser: '$BrowserId'."
     }
 
-    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
     $downloadUrl = Resolve-WinUtilISOBrowserUrl -Browser $browser
-    $uri = [uri]$downloadUrl
-    if ($uri.Scheme -ne "https") {
-        throw "Refusing non-HTTPS browser installer URL for $($browser.DisplayName): $downloadUrl"
-    }
-    if (@($browser.AllowedHosts) -notcontains $uri.Host.ToLowerInvariant()) {
-        throw "Refusing untrusted host '$($uri.Host)' for $($browser.DisplayName)."
-    }
+    $verifiedUrl = Resolve-WinUtilAllowedRedirectUrl -StartUrl $downloadUrl -AllowedHosts $browser.AllowedHosts -MaxHops 10 -TimeoutSeconds 30
 
     $browsersDir = Join-Path $ContentRoot 'sources\$OEM$\$$\Setup\Scripts\Browsers'
     New-Item -Path $browsersDir -ItemType Directory -Force | Out-Null
     $targetPath = Join-Path $browsersDir $browser.FileName
 
-    & $Logger "Downloading verified offline installer for $($browser.DisplayName) from $downloadUrl..."
+    & $Logger "Downloading verified offline installer for $($browser.DisplayName) from $verifiedUrl..."
     try {
-        $headers = @{ "User-Agent" = "WinUtil-Win11Creator/1.0" }
-        Invoke-WebRequest -Uri $downloadUrl -OutFile $targetPath -UseBasicParsing -Headers $headers -MaximumRedirection 10 -TimeoutSec 300 -ErrorAction Stop
+        $allowedLower = @($browser.AllowedHosts | ForEach-Object { ([string]$_).ToLowerInvariant() })
+        $currentUrl = $verifiedUrl
+        $downloaded = $false
+
+        for ($hop = 0; $hop -le 10; $hop++) {
+            $uri = [uri]$currentUrl
+            if ($uri.Scheme -ne "https") {
+                throw "Refusing non-HTTPS browser installer URL: $currentUrl"
+            }
+            if ($allowedLower -notcontains $uri.Host.ToLowerInvariant()) {
+                throw "Refusing untrusted host '$($uri.Host)' for $($browser.DisplayName)."
+            }
+
+            $req = [System.Net.HttpWebRequest]::Create($currentUrl)
+            $req.Method = "GET"
+            $req.UserAgent = "WinUtil-Win11Creator/1.0"
+            $req.AllowAutoRedirect = $false
+            $req.Timeout = 300000
+            $req.ReadWriteTimeout = 300000
+
+            $resp = $null
+            try {
+                try {
+                    $resp = $req.GetResponse()
+                } catch [System.Net.WebException] {
+                    if ($_.Exception.Response) {
+                        $resp = $_.Exception.Response
+                    } else {
+                        throw
+                    }
+                }
+                $statusCode = [int]$resp.StatusCode
+                if ($statusCode -in 301, 302, 303, 307, 308) {
+                    $location = [string]$resp.Headers["Location"]
+                    if ([string]::IsNullOrWhiteSpace($location)) {
+                        throw "Redirect response ($statusCode) missing Location header while downloading $($browser.DisplayName)."
+                    }
+                    $currentUrl = ([uri]::new($uri, $location)).AbsoluteUri
+                    continue
+                }
+                if ($statusCode -lt 200 -or $statusCode -ge 300) {
+                    throw "HTTP download failed with status $statusCode for $($browser.DisplayName)."
+                }
+
+                $respStream = $resp.GetResponseStream()
+                $fileStream = [System.IO.File]::Create($targetPath)
+                try {
+                    $respStream.CopyTo($fileStream)
+                } finally {
+                    $fileStream.Dispose()
+                    if ($respStream) { $respStream.Dispose() }
+                }
+                $downloaded = $true
+                break
+            } finally {
+                if ($resp) { $resp.Close() }
+            }
+        }
+
+        if (-not $downloaded) {
+            throw "Exceeded maximum redirect hops while downloading $($browser.DisplayName)."
+        }
 
         if (-not (Test-Path -LiteralPath $targetPath)) {
             throw "Downloaded installer file is missing: $targetPath"

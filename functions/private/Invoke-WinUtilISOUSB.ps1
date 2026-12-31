@@ -14,13 +14,45 @@ function Get-WinUtilISOConstants {
 }
 
 function Get-WinUtilByteArraySha256 {
-    param([Parameter(Mandatory)][byte[]]$Bytes)
+    param([Parameter(Mandatory)][AllowEmptyCollection()][byte[]]$Bytes)
 
     $sha = [System.Security.Cryptography.SHA256]::Create()
     try {
         return ([BitConverter]::ToString($sha.ComputeHash($Bytes))).Replace("-", "").ToLowerInvariant()
     } finally {
         $sha.Dispose()
+    }
+}
+
+function Assert-WinUtilUSBDiskCapacity {
+    <#
+    .SYNOPSIS
+        Validates that a disk can fit the GPT overhead, 1 MiB UEFI:NTFS partition, and ISO content.
+    #>
+    param(
+        [Parameter(Mandatory)][int]$DiskNumber,
+        [Parameter(Mandatory)][int64]$DiskSizeBytes,
+        [Parameter(Mandatory)][int64]$ContentSizeBytes
+    )
+
+    $oneMiB = [int64]1048576
+    $minNtfsBytes = [int64]64 * $oneMiB
+    $ntfsOverheadBytes = [int64]32 * $oneMiB
+    $usableEnd = [int64]([Math]::Floor(($DiskSizeBytes - $oneMiB) / $oneMiB) * $oneMiB)
+    $part1Size = $usableEnd - (2 * $oneMiB)
+
+    if ($part1Size -lt $minNtfsBytes) {
+        throw "Disk $DiskNumber is too small for Windows 11 GPT NTFS + UEFI:NTFS layout (usable NTFS partition: $([math]::Round($part1Size / 1MB, 1)) MB, minimum: 64 MB)."
+    }
+
+    $requiredBytes = $ContentSizeBytes + $ntfsOverheadBytes
+    if ($part1Size -lt $requiredBytes) {
+        throw "Disk $DiskNumber is too small for the selected image. Required (with NTFS/GPT/UEFI:NTFS overhead): $([math]::Round($requiredBytes / 1GB, 2)) GB, available: $([math]::Round($part1Size / 1GB, 2)) GB."
+    }
+
+    return [pscustomobject]@{
+        Part1SizeBytes = $part1Size
+        Part1SizeMB    = [int][Math]::Floor($part1Size / $oneMiB)
     }
 }
 
@@ -109,7 +141,7 @@ namespace WinUtil
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool WriteFile(
             SafeFileHandle hFile,
-            byte[] lpBuffer,
+            IntPtr lpBuffer,
             uint nNumberOfBytesToWrite,
             out uint lpNumberOfBytesWritten,
             IntPtr lpOverlapped);
@@ -117,13 +149,21 @@ namespace WinUtil
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool ReadFile(
             SafeFileHandle hFile,
-            byte[] lpBuffer,
+            IntPtr lpBuffer,
             uint nNumberOfBytesToRead,
             out uint lpNumberOfBytesRead,
             IntPtr lpOverlapped);
 
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool FlushFileBuffers(SafeFileHandle hFile);
+
+        public static IntPtr AlignPointer(IntPtr rawPointer, int alignment)
+        {
+            long align = Math.Max(alignment, 4096);
+            long addr = rawPointer.ToInt64();
+            long aligned = (addr + align - 1) & ~(align - 1);
+            return new IntPtr(aligned);
+        }
 
         public static void WriteSectorAligned(int diskNumber, long byteOffset, byte[] data)
         {
@@ -133,13 +173,14 @@ namespace WinUtil
                 throw new ArgumentException("data length must be non-empty and 512-byte aligned.");
 
             string path = @"\\.\PhysicalDrive" + diskNumber;
+            IntPtr rawBuffer = IntPtr.Zero;
             using (SafeFileHandle handle = CreateFileW(
                 path,
                 GENERIC_READ | GENERIC_WRITE,
                 FILE_SHARE_READ | FILE_SHARE_WRITE,
                 IntPtr.Zero,
                 OPEN_EXISTING,
-                FILE_FLAG_WRITE_THROUGH,
+                FILE_FLAG_WRITE_THROUGH | FILE_FLAG_NO_BUFFERING,
                 IntPtr.Zero))
             {
                 if (handle.IsInvalid)
@@ -149,9 +190,22 @@ namespace WinUtil
                 if (!SetFilePointerEx(handle, byteOffset, out newPos, FILE_BEGIN))
                     throw new Win32Exception(Marshal.GetLastWin32Error(), "Failed to seek on " + path + ".");
 
-                uint written;
-                if (!WriteFile(handle, data, (uint)data.Length, out written, IntPtr.Zero) || written != (uint)data.Length)
-                    throw new Win32Exception(Marshal.GetLastWin32Error(), "Raw write failed on " + path + " (wrote " + written + "/" + data.Length + " bytes).");
+                try
+                {
+                    int alignment = 4096;
+                    rawBuffer = Marshal.AllocHGlobal(data.Length + alignment);
+                    IntPtr alignedBuffer = AlignPointer(rawBuffer, alignment);
+                    Marshal.Copy(data, 0, alignedBuffer, data.Length);
+
+                    uint written;
+                    if (!WriteFile(handle, alignedBuffer, (uint)data.Length, out written, IntPtr.Zero) || written != (uint)data.Length)
+                        throw new Win32Exception(Marshal.GetLastWin32Error(), "Raw write failed on " + path + " (wrote " + written + "/" + data.Length + " bytes).");
+                }
+                finally
+                {
+                    if (rawBuffer != IntPtr.Zero)
+                        Marshal.FreeHGlobal(rawBuffer);
+                }
 
                 if (!FlushFileBuffers(handle))
                     throw new Win32Exception(Marshal.GetLastWin32Error(), "FlushFileBuffers failed on " + path + ".");
@@ -166,6 +220,7 @@ namespace WinUtil
                 throw new ArgumentException("length must be positive and 512-byte aligned.");
 
             string path = @"\\.\PhysicalDrive" + diskNumber;
+            IntPtr rawBuffer = IntPtr.Zero;
             using (SafeFileHandle handle = CreateFileW(
                 path,
                 GENERIC_READ,
@@ -182,12 +237,25 @@ namespace WinUtil
                 if (!SetFilePointerEx(handle, byteOffset, out newPos, FILE_BEGIN))
                     throw new Win32Exception(Marshal.GetLastWin32Error(), "Failed to seek on " + path + ".");
 
-                byte[] buffer = new byte[length];
-                uint read;
-                if (!ReadFile(handle, buffer, (uint)length, out read, IntPtr.Zero) || read != (uint)length)
-                    throw new Win32Exception(Marshal.GetLastWin32Error(), "Raw read failed on " + path + " (read " + read + "/" + length + " bytes).");
+                try
+                {
+                    int alignment = 4096;
+                    rawBuffer = Marshal.AllocHGlobal(length + alignment);
+                    IntPtr alignedBuffer = AlignPointer(rawBuffer, alignment);
 
-                return buffer;
+                    uint read;
+                    if (!ReadFile(handle, alignedBuffer, (uint)length, out read, IntPtr.Zero) || read != (uint)length)
+                        throw new Win32Exception(Marshal.GetLastWin32Error(), "Raw read failed on " + path + " (read " + read + "/" + length + " bytes).");
+
+                    byte[] buffer = new byte[length];
+                    Marshal.Copy(alignedBuffer, buffer, 0, length);
+                    return buffer;
+                }
+                finally
+                {
+                    if (rawBuffer != IntPtr.Zero)
+                        Marshal.FreeHGlobal(rawBuffer);
+                }
             }
         }
     }
@@ -431,7 +499,7 @@ function Invoke-WinUtilISOWriteUSB {
             $sourceImageLeaf = Split-Path -Path $sourceImageFile -Leaf
             $sourceImageSize = (Get-Item -LiteralPath $sourceImageFile).Length
 
-            # Pre-wipe disk revalidation (TOCTOU)
+            # Pre-wipe disk revalidation (TOCTOU) and capacity check BEFORE diskpart clean
             $stage = "Disk_Revalidated"
             Step-WinUtilJob -Status "Re-validating target disk..." -Percent 5
             $currentFingerprint = Get-WinUtilDiskFingerprint -DiskNumber $DiskNumber
@@ -442,6 +510,13 @@ function Invoke-WinUtilISOWriteUSB {
             if (-not $matchResult.IsMatch) {
                 throw "Target disk changed after confirmation: $($matchResult.Mismatches -join '; ')"
             }
+
+            $contentSizeBytes = [int64]((Get-ChildItem -LiteralPath $streamSource -File -Recurse -Force | Measure-Object -Property Length -Sum).Sum)
+            if ($fastOverlay -and $overlayDir) {
+                $overlaySizeBytes = [int64]((Get-ChildItem -LiteralPath $overlayDir -File -Recurse -Force | Measure-Object -Property Length -Sum).Sum)
+                if ($overlaySizeBytes) { $contentSizeBytes += $overlaySizeBytes }
+            }
+            $diskLayout = Assert-WinUtilUSBDiskCapacity -DiskNumber $DiskNumber -DiskSizeBytes $currentFingerprint.Size -ContentSizeBytes $contentSizeBytes
 
             # Phase 1: Clean disk
             $stage = "Disk_Wiped"
@@ -480,19 +555,7 @@ function Invoke-WinUtilISOWriteUSB {
                 Write-WinUtilISOLog "Disk $DiskNumber converted to GPT (was $($diskObj.PartitionStyle))."
             }
 
-            $oneMiB = [int64]1048576
-            $diskSize = [int64](Get-Disk -Number $DiskNumber).Size
-            # Reserve 1 MiB at start (GPT header + alignment), 1 MiB for UEFI:NTFS, and trailing backup GPT slack (1 MiB)
-            $usableEnd = [int64]([Math]::Floor(($diskSize - $oneMiB) / $oneMiB) * $oneMiB)
-            $part1Offset = $oneMiB
-            $part2Size = $oneMiB
-            $part1Size = $usableEnd - $part1Offset - $part2Size
-            if ($part1Size -lt (64 * $oneMiB)) {
-                throw "Disk $DiskNumber is too small for Windows 11 GPT NTFS + UEFI:NTFS layout."
-            }
-            $part1SizeMB = [int][Math]::Floor($part1Size / $oneMiB)
-            $part1ExactSize = [int64]$part1SizeMB * $oneMiB
-            $part2Offset = $part1Offset + $part1ExactSize
+            $part1SizeMB = $diskLayout.Part1SizeMB
 
             $dpFile2 = Join-Path $env:TEMP "winutil_diskpart2_$(Get-Random).txt"
             $tempFiles.Add($dpFile2)
@@ -584,12 +647,6 @@ function Invoke-WinUtilISOWriteUSB {
             Write-WinUtilISOLog "Partition $($uefiPart.PartitionNumber) locked with GPT attributes $($constants.GptLockedAttributes) (no drive letter)."
 
             # Capacity check before copy
-            $contentSizeBytes = (Get-ChildItem -LiteralPath $streamSource -File -Recurse -Force | Measure-Object -Property Length -Sum).Sum
-            if ($fastOverlay -and $overlayDir) {
-                $overlaySizeBytes = (Get-ChildItem -LiteralPath $overlayDir -File -Recurse -Force | Measure-Object -Property Length -Sum).Sum
-                if ($overlaySizeBytes) { $contentSizeBytes += $overlaySizeBytes }
-            }
-            if (-not $contentSizeBytes) { $contentSizeBytes = 0 }
             $usbVolume = Get-Volume -DriveLetter $usbLetter
             $partitionFreeBytes = [int64]$usbVolume.SizeRemaining
             Write-WinUtilISOLog "Content size: $([math]::Round($contentSizeBytes / 1GB, 2)) GB. USB NTFS free: $([math]::Round($partitionFreeBytes / 1GB, 2)) GB."
@@ -639,7 +696,7 @@ function Invoke-WinUtilISOWriteUSB {
                 throw "Post-write verification failed: missing $destImageFile."
             }
             $destImageSize = (Get-Item -LiteralPath $destImageFile).Length
-            if ($fastOverlay -and $destImageSize -ne $sourceImageSize) {
+            if ($destImageSize -ne $sourceImageSize) {
                 throw "Post-write verification failed: $sourceImageLeaf byte size mismatch (expected $sourceImageSize, got $destImageSize)."
             }
 

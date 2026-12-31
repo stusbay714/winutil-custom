@@ -444,20 +444,116 @@ Describe "Win11 Creator setup media" {
         $diskHash | Should -Be $expectedHash
 
         $compiledPath = Join-Path $script:repoRoot 'winutil.ps1'
-        if (Test-Path -LiteralPath $compiledPath) {
-            $compiledText = Get-Content -LiteralPath $compiledPath -Raw
-            $m = [regex]::Match($compiledText, "(?s)\`$WinUtilUefiNtfsImgBase64\s*=\s*@'\r?\n(.*?)\r?\n'@")
-            $m.Success | Should -BeTrue
-            $embeddedBytes = [Convert]::FromBase64String($m.Groups[1].Value.Trim())
-            $embeddedBytes.Length | Should -Be $expectedSize
-            $sha = [System.Security.Cryptography.SHA256]::Create()
-            try {
-                $embeddedHash = ([BitConverter]::ToString($sha.ComputeHash($embeddedBytes))).Replace('-', '').ToLowerInvariant()
-            } finally {
-                $sha.Dispose()
-            }
-            $embeddedHash | Should -Be $expectedHash
+        Test-Path -LiteralPath $compiledPath | Should -BeTrue
+        $compiledText = Get-Content -LiteralPath $compiledPath -Raw
+        $m = [regex]::Match($compiledText, "(?s)\`$WinUtilUefiNtfsImgBase64\s*=\s*@'\r?\n(.*?)\r?\n'@")
+        $m.Success | Should -BeTrue
+        $embeddedBytes = [Convert]::FromBase64String($m.Groups[1].Value.Trim())
+        $embeddedBytes.Length | Should -Be $expectedSize
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        try {
+            $embeddedHash = ([BitConverter]::ToString($sha.ComputeHash($embeddedBytes))).Replace('-', '').ToLowerInvariant()
+        } finally {
+            $sha.Dispose()
         }
+        $embeddedHash | Should -Be $expectedHash
+    }
+
+    It "handles empty byte array and unpartitioned USB disks without throwing" {
+        . $script:isoUsbWorkflowPath
+        $emptyHash = Get-WinUtilByteArraySha256 -Bytes ([byte[]]@())
+        $emptyHash | Should -Be 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'
+
+        Mock Get-Disk {
+            [pscustomobject]@{
+                Number         = 5
+                UniqueId       = 'RAW-USB-01'
+                SerialNumber   = 'SN-RAW-01'
+                FriendlyName   = 'Raw USB Stick'
+                Size           = [int64]16GB
+                BusType        = 'USB'
+                IsBoot         = $false
+                IsSystem       = $false
+            }
+        }
+        Mock Get-Partition { return @() }
+        $fp = Get-WinUtilDiskFingerprint -DiskNumber 5
+        $fp.DiskNumber | Should -Be 5
+        $fp.PartitionLayoutHash | Should -Be $emptyHash
+    }
+
+    It "rejects undersized USB disks before diskpart clean runs" {
+        . $script:isoUsbWorkflowPath
+        { Assert-WinUtilUSBDiskCapacity -DiskNumber 3 -DiskSizeBytes ([int64]32MB) -ContentSizeBytes ([int64]1MB) } | Should -Throw '*too small*'
+        { Assert-WinUtilUSBDiskCapacity -DiskNumber 3 -DiskSizeBytes ([int64]2GB) -ContentSizeBytes ([int64]5GB) } | Should -Throw '*too small*'
+
+        $layout = Assert-WinUtilUSBDiskCapacity -DiskNumber 3 -DiskSizeBytes ([int64]16GB) -ContentSizeBytes ([int64]6GB)
+        $layout.Part1SizeMB | Should -BeGreaterThan 6144
+
+        $usbText = Get-Content -LiteralPath $script:isoUsbWorkflowPath -Raw
+        $capIdx = $usbText.IndexOf('Assert-WinUtilUSBDiskCapacity -DiskNumber')
+        $wipeIdx = $usbText.IndexOf('$diskWiped = $true')
+        $capIdx | Should -BeGreaterThan -1
+        $wipeIdx | Should -BeGreaterThan $capIdx
+    }
+
+    It "revalidates every redirect hop against AllowedHosts and HTTPS" {
+        . $script:isoScriptPath
+        $allowed = @('download.example.com', 'cdn.example.com')
+
+        $hopIdx = 0
+        $validFinal = Resolve-WinUtilAllowedRedirectUrl -StartUrl 'https://download.example.com/start' -AllowedHosts $allowed -SendRequest {
+            param($url)
+            $script:hopIdx++
+            if ($url -eq 'https://download.example.com/start') {
+                return [pscustomobject]@{ StatusCode = 302; Location = 'https://cdn.example.com/file.exe' }
+            }
+            return [pscustomobject]@{ StatusCode = 200; Location = '' }
+        }
+        $validFinal | Should -Be 'https://cdn.example.com/file.exe'
+
+        {
+            Resolve-WinUtilAllowedRedirectUrl -StartUrl 'https://download.example.com/start' -AllowedHosts $allowed -SendRequest {
+                param($url)
+                return [pscustomobject]@{ StatusCode = 302; Location = 'https://evil.example.net/payload.exe' }
+            }
+        } | Should -Throw '*disallowed host*'
+
+        {
+            Resolve-WinUtilAllowedRedirectUrl -StartUrl 'https://download.example.com/start' -AllowedHosts $allowed -SendRequest {
+                param($url)
+                return [pscustomobject]@{ StatusCode = 302; Location = 'http://cdn.example.com/file.exe' }
+            }
+        } | Should -Throw '*non-HTTPS*'
+    }
+
+    It "aligns unmanaged buffers for FILE_FLAG_NO_BUFFERING raw disk I/O" {
+        . $script:isoUsbWorkflowPath
+        Initialize-WinUtilRawDiskIOType
+        $raw = [IntPtr]::new(4097)
+        $aligned = [WinUtil.RawDiskIO]::AlignPointer($raw, 4096)
+        ($aligned.ToInt64() % 4096) | Should -Be 0
+        $aligned.ToInt64() | Should -Be 8192
+
+        $usbText = Get-Content -LiteralPath $script:isoUsbWorkflowPath -Raw
+        $usbText | Should -Match ([regex]::Escape('Marshal.AllocHGlobal'))
+        $usbText | Should -Match ([regex]::Escape('Marshal.FreeHGlobal'))
+        $usbText | Should -Match ([regex]::Escape('FILE_FLAG_WRITE_THROUGH | FILE_FLAG_NO_BUFFERING'))
+    }
+
+    It "runs post-write install image size check in both standard and fast-overlay modes" {
+        $usbText = Get-Content -LiteralPath $script:isoUsbWorkflowPath -Raw
+        $usbText | Should -Not -Match ([regex]::Escape('if ($fastOverlay -and $destImageSize -ne $sourceImageSize)'))
+        $usbText | Should -Match ([regex]::Escape('if ($destImageSize -ne $sourceImageSize)'))
+    }
+
+    It "pins uefi-ntfs.img to an immutable commit URL and preserves TLS flags" {
+        $compileText = Get-Content -LiteralPath (Join-Path $script:repoRoot 'Compile.ps1') -Raw
+        $compileText | Should -Match 'https://raw\.githubusercontent\.com/pbatard/rufus/[0-9a-f]{40}/res/uefi/uefi-ntfs\.img'
+        $compileText | Should -Match ([regex]::Escape('-bor [Net.SecurityProtocolType]::Tls12'))
+
+        $isoScriptText = Get-Content -LiteralPath $script:isoScriptPath -Raw
+        $isoScriptText | Should -Match ([regex]::Escape('-bor [Net.SecurityProtocolType]::Tls12'))
     }
 
     It "enforces strict negative invariant when hardware bypass is unchecked" {

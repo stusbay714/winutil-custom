@@ -873,6 +873,45 @@ function Invoke-WinUtilISOCleanAndReset {
     }
 }
 
+function Clear-WinUtilISOWorkDir {
+    <#
+    .SYNOPSIS
+        Dismounts any source ISO mounted by WinUtil and removes the temporary working directory.
+    #>
+    param(
+        [string]$WorkDir
+    )
+
+    $sourceIso = $sync["Win11ISOImagePath"]
+    if ($sourceIso) {
+        try {
+            $mountedISO = Get-DiskImage -ImagePath $sourceIso -ErrorAction SilentlyContinue
+            if ($mountedISO -and $mountedISO.Attached) {
+                Write-WinUtilISOLog "Dismounting source ISO: $sourceIso"
+                Dismount-DiskImage -ImagePath $sourceIso -ErrorAction Stop
+            }
+        } catch {
+            Write-WinUtilISOLog -Level "WARN" -Message "Could not dismount source ISO '$sourceIso' during cleanup: $_"
+        }
+    }
+
+    if ($WorkDir -and (Test-Path -LiteralPath $WorkDir)) {
+        try {
+            Remove-Item -LiteralPath $WorkDir -Recurse -Force -ErrorAction Stop
+            Write-WinUtilISOLog "Cleaned up temporary working directory: $WorkDir"
+        } catch {
+            Write-WinUtilISOLog -Level "WARN" -Message "Could not remove temporary working directory '$WorkDir': $_"
+        }
+    }
+
+    $sync["Win11ISOWorkDir"]     = $null
+    $sync["Win11ISOContentsDir"] = $null
+    $sync["Win11ISOImagePath"]   = $null
+    $sync["Win11ISODriveLetter"] = $null
+    $sync["Win11ISOWimPath"]     = $null
+    $sync["Win11ISOImageInfo"]   = $null
+}
+
 function Invoke-WinUtilISOExport {
     $contentsDir = $sync["Win11ISOContentsDir"]
 
@@ -901,6 +940,10 @@ function Invoke-WinUtilISOExport {
         Invoke-WPFUIThread -ScriptBlock { $sync["WPFWin11ISOChooseISOButton"].IsEnabled = $false }
         Set-WinUtilISOStep -Step "Working" -Label "Building the ISO file"
 
+        $mountedIsoByThisRun = [ref]$false
+        $mountedIsoPath = $null
+        $tempMaterializedDir = $null
+
         try {
             $oscdimg = Get-WinUtilOscdimgPath
             if (-not $oscdimg) {
@@ -914,7 +957,9 @@ function Invoke-WinUtilISOExport {
                 $materializedDir = Join-Path $WorkDir "iso_contents"
                 Step-WinUtilJob -Status "Materializing full ISO contents for export..." -Percent 5
                 Write-WinUtilISOLog "Fast Overlay mode detected: copying mounted source ISO to $materializedDir and merging overlay..."
-                $sourceDrive = Resolve-WinUtilISOSourceDrive -IsoPath ([string]$manifest.SourceIsoPath)
+                $mountedIsoPath = [string]$manifest.SourceIsoPath
+                $sourceDrive = Resolve-WinUtilISOSourceDrive -IsoPath $mountedIsoPath -MountedByThisCall $mountedIsoByThisRun
+                $tempMaterializedDir = $materializedDir
                 New-Item -ItemType Directory -Path $materializedDir -Force | Out-Null
                 Invoke-WinUtilRobocopy -Source $sourceDrive -Destination $materializedDir -Arguments @("/E","/NFL","/NDL","/NJH","/NJS")
                 Invoke-WinUtilRobocopy -Source ([string]$manifest.OverlayDir) -Destination $materializedDir -Arguments @("/E","/NFL","/NDL","/NJH","/NJS")
@@ -977,13 +1022,17 @@ function Invoke-WinUtilISOExport {
                 throw "oscdimg exited with code $($proc.ExitCode). Check the status log for details."
             }
 
+            Clear-WinUtilISOWorkDir -WorkDir $WorkDir
+            $tempMaterializedDir = $null
+
             Step-WinUtilJob -Status "ISO exported" -Percent 100
             Write-WinUtilISOLog "ISO exported successfully: $outputISO"
             Invoke-WPFUIThread -Parameters @{ OutputISO = $outputISO } -ScriptBlock {
                 param($OutputISO)
 
-                $sync["WPFWin11ISODoneLabel"].Text        = "ISO saved to $OutputISO"
+                $sync["WPFWin11ISODoneLabel"].Text        = "ISO saved to $OutputISO. Temporary files cleaned up."
                 $sync["WPFWin11ISODonePanel"].Visibility  = "Visible"
+                $sync["WPFWin11ISOOptionUSB"].Visibility  = "Collapsed"
             }
             Set-WinUtilISOStep -Step "Output"
             Show-WinUtilMessage -Message "ISO exported successfully!`n`n$outputISO" -Title "Export Complete" -Button "OK" -Icon "Info" | Out-Null
@@ -994,6 +1043,20 @@ function Invoke-WinUtilISOExport {
             Show-WinUtilMessage -Message "ISO export failed:`n`n$_" -Title "Error" -Button "OK" -Icon "Error" | Out-Null
             throw
         } finally {
+            if ($mountedIsoByThisRun.Value -and $mountedIsoPath) {
+                try {
+                    $isoImg = Get-DiskImage -ImagePath $mountedIsoPath -ErrorAction SilentlyContinue
+                    if ($isoImg -and $isoImg.Attached) {
+                        Write-WinUtilISOLog "Dismounting source ISO mounted by this run: $mountedIsoPath"
+                        Dismount-DiskImage -ImagePath $mountedIsoPath -ErrorAction Stop
+                    }
+                } catch {
+                    Write-WinUtilISOLog -Level "WARN" -Message "Could not dismount source ISO '$mountedIsoPath': $_"
+                }
+            }
+            if ($tempMaterializedDir -and (Test-Path -LiteralPath $tempMaterializedDir)) {
+                Remove-Item -LiteralPath $tempMaterializedDir -Recurse -Force -ErrorAction SilentlyContinue
+            }
             Invoke-WPFUIThread -ScriptBlock {
                 $sync["WPFWin11ISOChooseISOButton"].IsEnabled = $true
 

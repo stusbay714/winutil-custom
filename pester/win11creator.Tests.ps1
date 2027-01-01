@@ -1671,4 +1671,161 @@ Describe "Win11 Creator setup media" {
             $script:restorationCalls[3] | Should -Be 'Medic registry'
         }
     }
+
+    Context "Post-install and host temp cleanup" {
+        It "generates FirstLogon and WinUtil-PostInstall scripts with guaranteed cleanup and zero AST errors" {
+            $contentRoot = Join-Path ([IO.Path]::GetTempPath()) "WinUtilIsoCleanup_$([guid]::NewGuid())"
+            try {
+                New-Item -Path $contentRoot -ItemType Directory -Force | Out-Null
+                . $script:isoScriptPath
+                Invoke-WinUtilISOScript -ISOContentsDir $contentRoot `
+                    -AutoUnattendXml (Get-Content -Path $script:autoUnattendPath -Raw) `
+                    -BypassHardwareRequirements $false `
+                    -RemoveEdge $true `
+                    -ReplacementBrowser 'None' `
+                    -InstallEditionId 'Professional'
+
+                $firstLogonPath = Join-Path $contentRoot 'sources\$OEM$\$$\Setup\Scripts\FirstLogon.ps1'
+                $postInstallPath = Join-Path $contentRoot 'sources\$OEM$\$$\Setup\Scripts\WinUtil-PostInstall.ps1'
+
+                foreach ($scriptPath in @($firstLogonPath, $postInstallPath)) {
+                    Test-Path -LiteralPath $scriptPath | Should -BeTrue
+                    $tokens = $null
+                    $errs = $null
+                    $null = [System.Management.Automation.Language.Parser]::ParseFile($scriptPath, [ref]$tokens, [ref]$errs)
+                    $errs.Count | Should -Be 0
+                }
+
+                $firstLogonText = Get-Content -LiteralPath $firstLogonPath -Raw
+                $waitIdx = $firstLogonText.IndexOf('UserOnce.complete')
+                $cleanupIdx = $firstLogonText.IndexOf('WinUtil final post-install cleanup')
+                $restartIdx = $firstLogonText.IndexOf('Restart-Computer -Force')
+
+                $waitIdx | Should -BeGreaterThan -1
+                $cleanupIdx | Should -BeGreaterThan $waitIdx
+                $restartIdx | Should -BeGreaterThan $cleanupIdx
+
+                $firstLogonText | Should -Match ([regex]::Escape("Where-Object { `$_.Name -ne 'WinUtil-PostInstall.log' }"))
+                $firstLogonText | Should -Match ([regex]::Escape("Join-Path `$setupScriptsDir 'Browsers'"))
+                $firstLogonText | Should -Match ([regex]::Escape("Unregister-ScheduledTask -TaskName 'UnlockStartLayout'"))
+                $firstLogonText | Should -Match ([regex]::Escape('C:\Users\Default\NTUSER.DAT'))
+                $firstLogonText | Should -Match ([regex]::Escape('reg.exe unload $cleanupDefaultHive'))
+                $firstLogonText | Should -Match ([regex]::Escape("RunOnce"))
+                $firstLogonText | Should -Match ([regex]::Escape("StartLayoutFile"))
+                $firstLogonText | Should -Match ([regex]::Escape("LockedStartLayout"))
+                $firstLogonText | Should -Match ([regex]::Escape("UserOnce.log"))
+                $firstLogonText | Should -Match ([regex]::Escape("ViVeTool.zip"))
+                $firstLogonText | Should -Match ([regex]::Escape("Join-Path `$env:TEMP 'ViVeTool'"))
+                $firstLogonText | Should -Match ([regex]::Escape("sole retained diagnostic log: C:\Windows\Setup\Scripts\WinUtil-PostInstall.log"))
+
+                # Ensure ViVeTool download/extract/run in template is wrapped in try/finally
+                $firstLogonText | Should -Match '(?s)ViVeTool\.zip.*?try\s*\{.*?finally\s*\{.*?Remove-Item -LiteralPath \$viveZip, \$viveDir -Recurse -Force'
+
+                $postInstallText = Get-Content -LiteralPath $postInstallPath -Raw
+                $modFlagIdx = $postInstallText.IndexOf('$regionPolicyModified = $true')
+                $writeAllIdx = $postInstallText.IndexOf('[System.IO.File]::WriteAllText($regionPolicyPath')
+                $modFlagIdx | Should -BeGreaterThan -1
+                $writeAllIdx | Should -BeGreaterThan $modFlagIdx
+
+                $postInstallText | Should -Match ([regex]::Escape('$regionPolicyBackup = "$regionPolicyPath.winutil.bak"'))
+                $postInstallText | Should -Match ([regex]::Escape('Remove-Item -LiteralPath $regionPolicyBackup -Force -ErrorAction SilentlyContinue'))
+                $postInstallText | Should -Match ([regex]::Escape('$createdLegacyStubDir'))
+                $postInstallText | Should -Match ([regex]::Escape('msedge_installer.log'))
+                $postInstallText | Should -Match '(?s)HKU\\WinUtilDefault.*?try\s*\{.*?finally\s*\{.*?reg\.exe unload \$defaultHive'
+
+                # Browser install block cleans WinUtil-AppAssoc.xml and Browsers folder in finally
+                $isoScriptText = Get-Content -LiteralPath $script:isoScriptPath -Raw
+                $isoScriptText | Should -Match '(?s)finally\s*\{\s*Remove-Item -LiteralPath `\$appAssocPath -Force -ErrorAction SilentlyContinue\s*Remove-Item -LiteralPath `\$browsersDir -Recurse -Force -ErrorAction SilentlyContinue'
+            } finally {
+                Remove-Item -LiteralPath $contentRoot -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
+
+        It "removes DISM driver export log and staging folders in both success and failure runs" {
+            $isolatedTemp = Join-Path ([IO.Path]::GetTempPath()) "WinUtilDismTemp_$([guid]::NewGuid())"
+            $contentRoot = Join-Path $isolatedTemp 'content'
+            $installWim = Join-Path $contentRoot 'sources\install.wim'
+            $template = Get-Content -Path $script:autoUnattendPath -Raw
+            $originalTemp = $env:TEMP
+
+            try {
+                New-Item -Path (Split-Path $installWim -Parent) -ItemType Directory -Force | Out-Null
+                Set-Content -Path $installWim -Value 'mock-wim'
+                $env:TEMP = $isolatedTemp
+
+                New-WinUtilDriverExportHarness -Fixtures @(
+                    @{ Path = 'net_pkg'; Name = 'network.inf'; Class = 'Net' }
+                )
+                # Ensure mock /Export-Driver creates a real log file at /LogPath: to verify cleanup deletes it
+                $script:origDism = ${function:global:dism.exe}
+                Set-Item -Path function:global:dism.exe -Value {
+                    param([Parameter(ValueFromRemainingArguments)][string[]]$Arguments)
+                    $logArg = @($Arguments | Where-Object { $_ -like '/LogPath:*' }) | Select-Object -First 1
+                    if ($logArg) {
+                        $lp = $logArg.Substring('/LogPath:'.Length)
+                        [System.IO.File]::WriteAllText($lp, 'mock dism log')
+                    }
+                    & $script:origDism @Arguments
+                }
+                . $script:isoScriptPath
+                Invoke-WinUtilISOScript -ISOContentsDir $contentRoot -AutoUnattendXml $template -InjectCurrentSystemDrivers $true -InstallImagePath $installWim -InstallImageIndex 1 -InstallEditionId 'Professional'
+
+                @(Get-ChildItem -LiteralPath $isolatedTemp -Filter 'WinUtil_DismDriverExport_*.log' -ErrorAction SilentlyContinue).Count | Should -Be 0
+                @(Get-ChildItem -LiteralPath $isolatedTemp -Filter 'WinUtil_DriverExport_*' -ErrorAction SilentlyContinue).Count | Should -Be 0
+
+                # Failure path
+                New-WinUtilDriverExportHarness -Fixtures @(
+                    @{ Path = 'net_pkg'; Name = 'network.inf'; Class = 'Net' }
+                ) -FailAllAddDrivers -FailDiscard
+                $script:origDismFail = ${function:global:dism.exe}
+                Set-Item -Path function:global:dism.exe -Value {
+                    param([Parameter(ValueFromRemainingArguments)][string[]]$Arguments)
+                    $logArg = @($Arguments | Where-Object { $_ -like '/LogPath:*' }) | Select-Object -First 1
+                    if ($logArg) {
+                        $lp = $logArg.Substring('/LogPath:'.Length)
+                        [System.IO.File]::WriteAllText($lp, 'mock dism log')
+                    }
+                    & $script:origDismFail @Arguments
+                }
+                { Invoke-WinUtilISOScript -ISOContentsDir $contentRoot -AutoUnattendXml $template -InjectCurrentSystemDrivers $true -InstallImagePath $installWim -InstallImageIndex 1 -InstallEditionId 'Professional' } | Should -Throw
+
+                @(Get-ChildItem -LiteralPath $isolatedTemp -Filter 'WinUtil_DismDriverExport_*.log' -ErrorAction SilentlyContinue).Count | Should -Be 0
+                @(Get-ChildItem -LiteralPath $isolatedTemp -Filter 'WinUtil_DriverExport_*' -ErrorAction SilentlyContinue).Count | Should -Be 0
+            } finally {
+                $env:TEMP = $originalTemp
+                Remove-Item Function:\dism.exe -ErrorAction SilentlyContinue
+                Remove-Item -LiteralPath $isolatedTemp -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
+
+        It "cleans up host working directory via Clear-WinUtilISOWorkDir and wires it into ISO export and USB write" {
+            . ([scriptblock]::Create((Get-WinUtilFunctionText -Path $script:isoWorkflowPath -FunctionName 'Clear-WinUtilISOWorkDir')))
+            function Write-WinUtilISOLog { param($Message, $Level) }
+
+            $fakeWorkDir = Join-Path ([IO.Path]::GetTempPath()) "WinUtil_Win11ISO_CleanupTest_$([guid]::NewGuid().ToString('N').Substring(0,8))"
+            New-Item -Path (Join-Path $fakeWorkDir 'overlay') -ItemType Directory -Force | Out-Null
+            Set-Content -LiteralPath (Join-Path $fakeWorkDir 'overlay\dummy.txt') -Value 'test' -Encoding ASCII
+
+            $sync = @{
+                Win11ISOWorkDir     = $fakeWorkDir
+                Win11ISOContentsDir = (Join-Path $fakeWorkDir 'overlay')
+                Win11ISOImagePath   = $null
+                Win11ISODriveLetter = 'E:'
+                Win11ISOWimPath     = 'E:\sources\install.wim'
+                Win11ISOImageInfo   = @()
+            }
+
+            Clear-WinUtilISOWorkDir -WorkDir $fakeWorkDir
+            Test-Path -LiteralPath $fakeWorkDir | Should -BeFalse
+            $sync['Win11ISOWorkDir'] | Should -BeNullOrEmpty
+            $sync['Win11ISOContentsDir'] | Should -BeNullOrEmpty
+
+            $script:exportFunction | Should -Match ([regex]::Escape('Clear-WinUtilISOWorkDir -WorkDir $WorkDir'))
+            $script:exportFunction | Should -Match ([regex]::Escape('$mountedIsoByThisRun'))
+            $script:exportFunction | Should -Match ([regex]::Escape('$tempMaterializedDir'))
+            $script:exportFunction | Should -Match ([regex]::Escape('if ($tempMaterializedDir -and (Test-Path -LiteralPath $tempMaterializedDir))'))
+
+            $script:writeUsbFunction | Should -Match ([regex]::Escape('Clear-WinUtilISOWorkDir -WorkDir $WorkDir'))
+        }
+    }
 }

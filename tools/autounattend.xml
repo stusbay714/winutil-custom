@@ -508,11 +508,14 @@ $scripts = @(
     {
         $viveDir = Join-Path $env:TEMP 'ViVeTool';
         $viveZip = Join-Path $env:TEMP 'ViVeTool.zip';
-        Invoke-WebRequest 'https://github.com/thebookisclosed/ViVe/releases/download/v0.3.4/ViVeTool-v0.3.4-IntelAmd.zip' -OutFile $viveZip;
-        Expand-Archive -Path $viveZip -DestinationPath $viveDir -Force;
-        Remove-Item -Path $viveZip -Force;
-        Start-Process -FilePath (Join-Path $viveDir 'ViVeTool.exe') -ArgumentList '/disable /id:47205210' -Wait -NoNewWindow;
-        Remove-Item -Path $viveDir -Recurse -Force;
+        try {
+            Invoke-WebRequest 'https://github.com/thebookisclosed/ViVe/releases/download/v0.3.4/ViVeTool-v0.3.4-IntelAmd.zip' -OutFile $viveZip;
+            Expand-Archive -Path $viveZip -DestinationPath $viveDir -Force;
+            Remove-Item -LiteralPath $viveZip -Force -ErrorAction SilentlyContinue;
+            Start-Process -FilePath (Join-Path $viveDir 'ViVeTool.exe') -ArgumentList '/disable /id:47205210' -Wait -NoNewWindow;
+        } finally {
+            Remove-Item -LiteralPath $viveZip, $viveDir -Recurse -Force -ErrorAction SilentlyContinue;
+        }
     };
     {
         Start-Process C:\Windows\System32\OneDriveSetup.exe -ArgumentList /uninstall -Wait

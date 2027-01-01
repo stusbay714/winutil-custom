@@ -779,14 +779,16 @@ function Invoke-WinUtilISOWriteUSB {
             }
 
             Write-WinUtilISOLog "Post-write verification passed (all 6 checks OK, UEFI:NTFS SHA-256 verified)."
+            Clear-WinUtilISOWorkDir -WorkDir $WorkDir
             Step-WinUtilJob -Status "USB write complete" -Percent 100
             Write-WinUtilISOLog "USB drive is ready for use."
 
             Invoke-WPFUIThread -Parameters @{ DiskNumber = $DiskNumber } -ScriptBlock {
                 param($DiskNumber)
 
-                $sync["WPFWin11ISODoneLabel"].Text = "Disk $DiskNumber is ready to boot from (GPT NTFS + UEFI:NTFS)."
+                $sync["WPFWin11ISODoneLabel"].Text = "Disk $DiskNumber is ready to boot from (GPT NTFS + UEFI:NTFS). Temporary files cleaned up."
                 $sync["WPFWin11ISODonePanel"].Visibility = "Visible"
+                $sync["WPFWin11ISOOptionUSB"].Visibility = "Collapsed"
             }
             Set-WinUtilISOStep -Step "Output"
             Show-WinUtilMessage -Message "USB drive created and verified successfully!`n`nYou can now boot from Disk $DiskNumber to install Windows 11." -Title "USB Ready" -Button "OK" -Icon "Info" | Out-Null

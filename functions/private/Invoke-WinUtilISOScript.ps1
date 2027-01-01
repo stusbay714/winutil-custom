@@ -734,6 +734,7 @@ function Invoke-WinUtilISOScript {
         # exported folders would not share this prefix unless it is expanded first.
         $driverExportRoot = (Get-Item -LiteralPath $driverExportRoot).FullName
         $imageMounted = $false
+        $dismLog = $null
 
         try {
             & $Logger "Exporting current system drivers before WIM driver injection..."
@@ -817,6 +818,9 @@ function Invoke-WinUtilISOScript {
             }
             Remove-Item -LiteralPath $mountDir -Recurse -Force -ErrorAction SilentlyContinue
             Remove-Item -LiteralPath $driverExportRoot -Recurse -Force -ErrorAction SilentlyContinue
+            if ($dismLog -and (Test-Path -LiteralPath $dismLog)) {
+                Remove-Item -LiteralPath $dismLog -Force -ErrorAction SilentlyContinue
+            }
         }
     }
 
@@ -970,7 +974,9 @@ Retail
         $regionPolicyBackup = "$regionPolicyPath.winutil.bak"
         $regionPolicyModified = $false
         $legacyStubPath = Join-Path $env:SystemRoot 'SystemApps\Microsoft.MicrosoftEdge_8wekyb3d8bbwe\MicrosoftEdge.exe'
+        $legacyStubDir = Split-Path -Path $legacyStubPath -Parent
         $createdLegacyStub = $false
+        $createdLegacyStubDir = -not (Test-Path -LiteralPath $legacyStubDir)
 
         try {
             foreach ($devKey in @(
@@ -1029,8 +1035,8 @@ Retail
                     }
                     if ($updatedEntries -gt 0) {
                         $jsonText = $policyJson | ConvertTo-Json -Depth 20
-                        [System.IO.File]::WriteAllText($regionPolicyPath, $jsonText, [System.Text.UTF8Encoding]::new($false))
                         $regionPolicyModified = $true
+                        [System.IO.File]::WriteAllText($regionPolicyPath, $jsonText, [System.Text.UTF8Encoding]::new($false))
                         Write-Host "[EdgeRemoval][Tier 1] Unlocked $updatedEntries policy entry(ies) in IntegratedServicesRegionPolicySet.json."
                     } else {
                         Write-Host '[EdgeRemoval][Tier 1] IntegratedServicesRegionPolicySet.json already allows Edge uninstall (no changes needed).'
@@ -1063,6 +1069,17 @@ Retail
             }
             if ($createdLegacyStub -and (Test-Path -LiteralPath $legacyStubPath)) {
                 Remove-Item -LiteralPath $legacyStubPath -Force -ErrorAction SilentlyContinue
+            }
+            if ($createdLegacyStubDir -and (Test-Path -LiteralPath $legacyStubDir) -and (@(Get-ChildItem -LiteralPath $legacyStubDir -Force -ErrorAction SilentlyContinue).Count -eq 0)) {
+                Remove-Item -LiteralPath $legacyStubDir -Force -ErrorAction SilentlyContinue
+            }
+            foreach ($edgeLogDir in @($env:TEMP, (Join-Path $env:SystemRoot 'Temp'))) {
+                if ($edgeLogDir) {
+                    $edgeLogFile = Join-Path $edgeLogDir 'msedge_installer.log'
+                    if (Test-Path -LiteralPath $edgeLogFile) {
+                        Remove-Item -LiteralPath $edgeLogFile -Force -ErrorAction SilentlyContinue
+                    }
+                }
             }
         }
 
@@ -1357,18 +1374,23 @@ $hardwareBypassBlock
     `$defaultHive = 'HKU\WinUtilDefault'
     reg.exe load `$defaultHive 'C:\Users\Default\NTUSER.DAT' 2>&1 | Out-Null
     if (`$LASTEXITCODE -eq 0) {
-        Set-WinUtilRegistryValue "`$defaultHive\Control Panel\UnsupportedHardwareNotificationCache" 'SV1' 'REG_DWORD' '0'
-        Set-WinUtilRegistryValue "`$defaultHive\Control Panel\UnsupportedHardwareNotificationCache" 'SV2' 'REG_DWORD' '0'
-        Set-WinUtilContentDeliveryManagerValues `$defaultHive
-        Set-WinUtilRegistryValue "`$defaultHive\Software\Microsoft\Windows\CurrentVersion\AdvertisingInfo" 'Enabled' 'REG_DWORD' '0'
-        Set-WinUtilRegistryValue "`$defaultHive\Software\Microsoft\Windows\CurrentVersion\Privacy" 'TailoredExperiencesWithDiagnosticDataEnabled' 'REG_DWORD' '0'
-        Set-WinUtilRegistryValue "`$defaultHive\Software\Microsoft\Speech_OneCore\Settings\OnlineSpeechPrivacy" 'HasAccepted' 'REG_DWORD' '0'
-        Set-WinUtilRegistryValue "`$defaultHive\Software\Microsoft\Input\TIPC" 'Enabled' 'REG_DWORD' '0'
-        Set-WinUtilRegistryValue "`$defaultHive\Software\Microsoft\InputPersonalization" 'RestrictImplicitInkCollection' 'REG_DWORD' '1'
-        Set-WinUtilRegistryValue "`$defaultHive\Software\Microsoft\InputPersonalization" 'RestrictImplicitTextCollection' 'REG_DWORD' '1'
-        Set-WinUtilRegistryValue "`$defaultHive\Software\Microsoft\InputPersonalization\TrainedDataStore" 'HarvestContacts' 'REG_DWORD' '0'
-        Set-WinUtilRegistryValue "`$defaultHive\Software\Microsoft\Personalization\Settings" 'AcceptedPrivacyPolicy' 'REG_DWORD' '0'
-        reg.exe unload `$defaultHive 2>&1 | Out-Null
+        try {
+            Set-WinUtilRegistryValue "`$defaultHive\Control Panel\UnsupportedHardwareNotificationCache" 'SV1' 'REG_DWORD' '0'
+            Set-WinUtilRegistryValue "`$defaultHive\Control Panel\UnsupportedHardwareNotificationCache" 'SV2' 'REG_DWORD' '0'
+            Set-WinUtilContentDeliveryManagerValues `$defaultHive
+            Set-WinUtilRegistryValue "`$defaultHive\Software\Microsoft\Windows\CurrentVersion\AdvertisingInfo" 'Enabled' 'REG_DWORD' '0'
+            Set-WinUtilRegistryValue "`$defaultHive\Software\Microsoft\Windows\CurrentVersion\Privacy" 'TailoredExperiencesWithDiagnosticDataEnabled' 'REG_DWORD' '0'
+            Set-WinUtilRegistryValue "`$defaultHive\Software\Microsoft\Speech_OneCore\Settings\OnlineSpeechPrivacy" 'HasAccepted' 'REG_DWORD' '0'
+            Set-WinUtilRegistryValue "`$defaultHive\Software\Microsoft\Input\TIPC" 'Enabled' 'REG_DWORD' '0'
+            Set-WinUtilRegistryValue "`$defaultHive\Software\Microsoft\InputPersonalization" 'RestrictImplicitInkCollection' 'REG_DWORD' '1'
+            Set-WinUtilRegistryValue "`$defaultHive\Software\Microsoft\InputPersonalization" 'RestrictImplicitTextCollection' 'REG_DWORD' '1'
+            Set-WinUtilRegistryValue "`$defaultHive\Software\Microsoft\InputPersonalization\TrainedDataStore" 'HarvestContacts' 'REG_DWORD' '0'
+            Set-WinUtilRegistryValue "`$defaultHive\Software\Microsoft\Personalization\Settings" 'AcceptedPrivacyPolicy' 'REG_DWORD' '0'
+        } finally {
+            [gc]::Collect()
+            [gc]::WaitForPendingFinalizers()
+            reg.exe unload `$defaultHive 2>&1 | Out-Null
+        }
     }
 
     Set-WinUtilContentDeliveryManagerValues 'HKCU'
@@ -1490,7 +1512,82 @@ $browserInstallBlock
         $postInstallFile.InnerText = $postInstallScript
         [void]$extensions.AppendChild($postInstallFile)
 
-        $firstLogonFile.InnerText = "& 'C:\Windows\Setup\Scripts\WinUtil-PostInstall.ps1';`r`n`r`n$($firstLogonFile.InnerText.Trim())"
+        $finalCleanupBlock = @'
+# WinUtil final post-install cleanup (runs only after UserOnce.complete is present).
+$explorerPolicyKey = 'HKCU:\Software\Policies\Microsoft\Windows\Explorer';
+$unlockWaitEnd = (Get-Date).AddSeconds(10);
+while ((Get-Date) -lt $unlockWaitEnd) {
+    $lockedVal = (Get-ItemProperty -LiteralPath $explorerPolicyKey -Name 'LockedStartLayout' -ErrorAction SilentlyContinue).LockedStartLayout;
+    if ($null -eq $lockedVal -or [int]$lockedVal -eq 0) { break; }
+    Start-Sleep -Milliseconds 500;
+}
+if (Test-Path -LiteralPath $explorerPolicyKey) {
+    Set-ItemProperty -LiteralPath $explorerPolicyKey -Name 'LockedStartLayout' -Value 0 -Type DWord -ErrorAction SilentlyContinue;
+    Remove-ItemProperty -LiteralPath $explorerPolicyKey -Name 'StartLayoutFile' -ErrorAction SilentlyContinue;
+}
+reg.exe delete 'HKCU\Software\Microsoft\Windows\CurrentVersion\RunOnce' /v 'UnattendedSetup' /f 2>&1 | Out-Null;
+
+$cleanupDefaultHive = 'HKU\WinUtilCleanupDefault';
+reg.exe load $cleanupDefaultHive 'C:\Users\Default\NTUSER.DAT' 2>&1 | Out-Null;
+if ($LASTEXITCODE -eq 0) {
+    try {
+        reg.exe delete "$cleanupDefaultHive\Software\Microsoft\Windows\CurrentVersion\RunOnce" /v 'UnattendedSetup' /f 2>&1 | Out-Null;
+        reg.exe delete "$cleanupDefaultHive\Software\Policies\Microsoft\Windows\Explorer" /v 'StartLayoutFile' /f 2>&1 | Out-Null;
+        reg.exe delete "$cleanupDefaultHive\Software\Policies\Microsoft\Windows\Explorer" /v 'LockedStartLayout' /f 2>&1 | Out-Null;
+    } finally {
+        [gc]::Collect();
+        [gc]::WaitForPendingFinalizers();
+        reg.exe unload $cleanupDefaultHive 2>&1 | Out-Null;
+    }
+}
+
+Unregister-ScheduledTask -TaskName 'UnlockStartLayout' -Confirm:$false -ErrorAction SilentlyContinue;
+if (Test-Path -LiteralPath 'C:\Windows\System32\Tasks\UnlockStartLayout') {
+    Remove-Item -LiteralPath 'C:\Windows\System32\Tasks\UnlockStartLayout' -Force -ErrorAction SilentlyContinue;
+}
+
+$winUtilLocalDir = Join-Path $env:LOCALAPPDATA 'WinUtil';
+Remove-Item -LiteralPath (Join-Path $winUtilLocalDir 'UserOnce.complete') -Force -ErrorAction SilentlyContinue;
+if ((Test-Path -LiteralPath $winUtilLocalDir) -and (@(Get-ChildItem -LiteralPath $winUtilLocalDir -Force -ErrorAction SilentlyContinue).Count -eq 0)) {
+    Remove-Item -LiteralPath $winUtilLocalDir -Force -ErrorAction SilentlyContinue;
+}
+foreach ($tempArtifact in @(
+    (Join-Path $env:TEMP 'UserOnce.log'),
+    (Join-Path $env:TEMP 'ViVeTool.zip'),
+    (Join-Path $env:TEMP 'ViVeTool')
+)) {
+    if ($tempArtifact -and (Test-Path -LiteralPath $tempArtifact)) {
+        Remove-Item -LiteralPath $tempArtifact -Recurse -Force -ErrorAction SilentlyContinue;
+    }
+}
+
+$setupScriptsDir = 'C:\Windows\Setup\Scripts';
+$browsersStagingDir = Join-Path $setupScriptsDir 'Browsers';
+if (Test-Path -LiteralPath $browsersStagingDir) {
+    Remove-Item -LiteralPath $browsersStagingDir -Recurse -Force -ErrorAction SilentlyContinue;
+}
+if (Test-Path -LiteralPath $setupScriptsDir) {
+    Get-ChildItem -LiteralPath $setupScriptsDir -Force -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -ne 'WinUtil-PostInstall.log' } |
+        ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue }
+}
+try {
+    [System.IO.File]::AppendAllText(
+        'C:\Windows\Setup\Scripts\WinUtil-PostInstall.log',
+        "WinUtil: Post-install cleanup complete (sole retained diagnostic log: C:\Windows\Setup\Scripts\WinUtil-PostInstall.log).`r`n",
+        [System.Text.UTF8Encoding]::new($false)
+    );
+} catch {}
+'@
+
+        $firstLogonBody = "& 'C:\Windows\Setup\Scripts\WinUtil-PostInstall.ps1';`r`n`r`n$($firstLogonFile.InnerText.Trim())"
+        $restartMatch = [regex]::Match($firstLogonBody, '(?m)^(\s*Restart-Computer\s+-Force;\s*)$')
+        if ($restartMatch.Success) {
+            $firstLogonBody = $firstLogonBody.Substring(0, $restartMatch.Index) + $finalCleanupBlock + "`r`n" + $firstLogonBody.Substring($restartMatch.Index)
+        } else {
+            $firstLogonBody = "$firstLogonBody`r`n`r`n$finalCleanupBlock"
+        }
+        $firstLogonFile.InnerText = $firstLogonBody
 
         # Strict negative invariant verification against generated XML (excluding generator URL comment)
         if (-not $BypassHardwareRequirements) {

@@ -24,6 +24,44 @@ function Get-WinUtilByteArraySha256 {
     }
 }
 
+function Get-WinUtilUSBTotalContentBytes {
+    <#
+    .SYNOPSIS
+        Computes total content bytes across the Windows ISO source, optional Fast Overlay, and bundled custom installers.
+    #>
+    param(
+        [Parameter(Mandatory)][string]$StreamSource,
+        [string]$OverlayDir = ""
+    )
+
+    [int64]$sourceBytes = 0
+    if (Test-Path -LiteralPath $StreamSource) {
+        $sourceSum = (Get-ChildItem -LiteralPath $StreamSource -File -Recurse -Force -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum
+        if ($sourceSum) { $sourceBytes = [int64]$sourceSum }
+    }
+
+    [int64]$overlayBytes = 0
+    if ($OverlayDir -and (Test-Path -LiteralPath $OverlayDir)) {
+        $overlaySum = (Get-ChildItem -LiteralPath $OverlayDir -File -Recurse -Force -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum
+        if ($overlaySum) { $overlayBytes = [int64]$overlaySum }
+    }
+
+    $installersRoot = if ($OverlayDir -and (Test-Path -LiteralPath $OverlayDir)) { $OverlayDir } else { $StreamSource }
+    $installersDir = Join-Path $installersRoot 'sources\$OEM$\$Docs\Public\Desktop\Installers'
+    [int64]$customInstallerBytes = 0
+    if (Test-Path -LiteralPath $installersDir) {
+        $instSum = (Get-ChildItem -LiteralPath $installersDir -File -Recurse -Force -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum
+        if ($instSum) { $customInstallerBytes = [int64]$instSum }
+    }
+
+    return [pscustomobject]@{
+        SourceBytes          = $sourceBytes
+        OverlayBytes         = $overlayBytes
+        CustomInstallerBytes = $customInstallerBytes
+        TotalBytes           = ($sourceBytes + $overlayBytes)
+    }
+}
+
 function Assert-WinUtilUSBDiskCapacity {
     <#
     .SYNOPSIS
@@ -32,7 +70,8 @@ function Assert-WinUtilUSBDiskCapacity {
     param(
         [Parameter(Mandatory)][int]$DiskNumber,
         [Parameter(Mandatory)][int64]$DiskSizeBytes,
-        [Parameter(Mandatory)][int64]$ContentSizeBytes
+        [Parameter(Mandatory)][int64]$ContentSizeBytes,
+        [int64]$CustomInstallerBytes = 0
     )
 
     $oneMiB = [int64]1048576
@@ -47,7 +86,12 @@ function Assert-WinUtilUSBDiskCapacity {
 
     $requiredBytes = $ContentSizeBytes + $ntfsOverheadBytes
     if ($part1Size -lt $requiredBytes) {
-        throw "Disk $DiskNumber is too small for the selected image. Required (with NTFS/GPT/UEFI:NTFS overhead): $([math]::Round($requiredBytes / 1GB, 2)) GB, available: $([math]::Round($part1Size / 1GB, 2)) GB."
+        $installerDetail = if ($CustomInstallerBytes -gt 0) {
+            " (including $([math]::Round($CustomInstallerBytes / 1GB, 2)) GB of bundled custom installers)"
+        } else {
+            ""
+        }
+        throw "Disk $DiskNumber is too small for the selected image$installerDetail. Required (with NTFS/GPT/UEFI:NTFS overhead): $([math]::Round($requiredBytes / 1GB, 2)) GB, available: $([math]::Round($part1Size / 1GB, 2)) GB."
     }
 
     return [pscustomobject]@{
@@ -549,12 +593,12 @@ function Invoke-WinUtilISOWriteUSB {
                 throw "Target disk changed after confirmation: $($matchResult.Mismatches -join '; ')"
             }
 
-            $contentSizeBytes = [int64]((Get-ChildItem -LiteralPath $streamSource -File -Recurse -Force | Measure-Object -Property Length -Sum).Sum)
-            if ($fastOverlay -and $overlayDir) {
-                $overlaySizeBytes = [int64]((Get-ChildItem -LiteralPath $overlayDir -File -Recurse -Force | Measure-Object -Property Length -Sum).Sum)
-                if ($overlaySizeBytes) { $contentSizeBytes += $overlaySizeBytes }
+            $contentSizeInfo = Get-WinUtilUSBTotalContentBytes -StreamSource $streamSource -OverlayDir $(if ($fastOverlay -and $overlayDir) { $overlayDir } else { "" })
+            $contentSizeBytes = $contentSizeInfo.TotalBytes
+            if ($contentSizeInfo.CustomInstallerBytes -gt 0) {
+                Write-WinUtilISOLog "Including $([math]::Round($contentSizeInfo.CustomInstallerBytes / 1MB, 1)) MB of bundled custom installers in USB capacity check."
             }
-            $diskLayout = Assert-WinUtilUSBDiskCapacity -DiskNumber $DiskNumber -DiskSizeBytes $currentFingerprint.Size -ContentSizeBytes $contentSizeBytes
+            $diskLayout = Assert-WinUtilUSBDiskCapacity -DiskNumber $DiskNumber -DiskSizeBytes $currentFingerprint.Size -ContentSizeBytes $contentSizeBytes -CustomInstallerBytes $contentSizeInfo.CustomInstallerBytes
 
             # Phase 1: Clean disk
             $stage = "Disk_Wiped"
@@ -752,6 +796,12 @@ function Invoke-WinUtilISOWriteUSB {
             }
             if (-not (Test-Path -LiteralPath (Join-Path $usbDrive 'sources\$OEM$'))) {
                 throw "Post-write verification failed: missing sources\`$OEM`$."
+            }
+            if ($contentSizeInfo.CustomInstallerBytes -gt 0) {
+                $destInstallersDir = Join-Path $usbDrive 'sources\$OEM$\$Docs\Public\Desktop\Installers'
+                if (-not (Test-Path -LiteralPath $destInstallersDir) -or @(Get-ChildItem -LiteralPath $destInstallersDir -File -ErrorAction SilentlyContinue).Count -eq 0) {
+                    throw "Post-write verification failed: missing bundled custom installers at '$destInstallersDir'."
+                }
             }
             if ($manifest -and $manifest.EditionId -and -not (Test-Path -LiteralPath (Join-Path $usbDrive "sources\ei.cfg"))) {
                 throw "Post-write verification failed: missing sources\ei.cfg."

@@ -351,6 +351,91 @@ function Invoke-WinUtilISOMountAndVerify {
     }
 }
 
+function Format-WinUtilISOFileSize {
+    param([int64]$Bytes)
+
+    if ($Bytes -le 0) { return "0 KB" }
+    if ($Bytes -ge 1GB) { return "$([math]::Round($Bytes / 1GB, 2)) GB" }
+    if ($Bytes -ge 1MB) { return "$([math]::Round($Bytes / 1MB, 1)) MB" }
+    return "$([math]::Max(1, [math]::Round($Bytes / 1KB, 0))) KB"
+}
+
+function Update-WinUtilISOCustomInstallersSummary {
+    $validFiles = @(
+        @($sync["Win11ISOCustomInstallers"]) |
+            Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } |
+            ForEach-Object { Get-Item -LiteralPath $_ }
+    )
+    $count = $validFiles.Count
+    $summaryCtrl = $sync["WPFWin11ISOInstallersSummary"]
+    $clearBtn = $sync["WPFWin11ISOClearInstallersButton"]
+
+    if ($count -eq 0) {
+        if ($summaryCtrl) { $summaryCtrl.Text = "No custom installers selected" }
+        if ($clearBtn) { $clearBtn.IsEnabled = $false }
+        return
+    }
+
+    $totalBytes = [int64](($validFiles | Measure-Object -Property Length -Sum).Sum)
+    $sizeLabel = Format-WinUtilISOFileSize -Bytes $totalBytes
+    $noun = if ($count -eq 1) { "file" } else { "files" }
+    if ($summaryCtrl) { $summaryCtrl.Text = "$count $noun selected ($sizeLabel)" }
+    if ($clearBtn) { $clearBtn.IsEnabled = $true }
+}
+
+function Invoke-WinUtilISOAddInstallers {
+    Add-Type -AssemblyName System.Windows.Forms
+
+    $dlg = [System.Windows.Forms.OpenFileDialog]::new()
+    $dlg.Title           = "Select Custom Installers (.exe / .msi)"
+    $dlg.Filter          = "Installers (*.exe;*.msi)|*.exe;*.msi"
+    $dlg.Multiselect     = $true
+    $dlg.CheckFileExists = $true
+
+    if ($dlg.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK) { return }
+
+    $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $merged = [System.Collections.Generic.List[string]]::new()
+
+    foreach ($existing in @($sync["Win11ISOCustomInstallers"])) {
+        if (-not $existing -or -not (Test-Path -LiteralPath $existing -PathType Leaf)) { continue }
+        $full = [System.IO.Path]::GetFullPath($existing)
+        $ext = [System.IO.Path]::GetExtension($full).ToLowerInvariant()
+        if ($ext -in @(".exe", ".msi") -and $seen.Add($full)) {
+            $merged.Add($full)
+        }
+    }
+
+    $skipped = 0
+    foreach ($candidate in @($dlg.FileNames)) {
+        if (-not $candidate -or -not (Test-Path -LiteralPath $candidate -PathType Leaf)) { $skipped++; continue }
+        $full = [System.IO.Path]::GetFullPath($candidate)
+        $ext = [System.IO.Path]::GetExtension($full).ToLowerInvariant()
+        if ($ext -notin @(".exe", ".msi")) { $skipped++; continue }
+        if ($seen.Add($full)) {
+            $merged.Add($full)
+        }
+    }
+
+    $sync["Win11ISOCustomInstallers"] = @($merged)
+    Update-WinUtilISOCustomInstallersSummary
+    Update-WinUtilISOModifySummary
+
+    $totalBytes = [int64](($merged | ForEach-Object { (Get-Item -LiteralPath $_).Length } | Measure-Object -Sum).Sum)
+    $sizeLabel = Format-WinUtilISOFileSize -Bytes $totalBytes
+    Write-WinUtilISOLog "Selected $($merged.Count) custom installer(s) ($sizeLabel) to bundle in Desktop\Installers."
+    if ($skipped -gt 0) {
+        Write-WinUtilISOLog -Level "WARN" -Message "Skipped $skipped invalid or unsupported file(s); only existing .exe and .msi files are allowed."
+    }
+}
+
+function Invoke-WinUtilISOClearInstallers {
+    $sync["Win11ISOCustomInstallers"] = @()
+    Update-WinUtilISOCustomInstallersSummary
+    Update-WinUtilISOModifySummary
+    Write-WinUtilISOLog "Cleared custom installers selection."
+}
+
 function Initialize-WinUtilISOBrowserOptions {
     $combo = $sync["WPFWin11ISOBrowserComboBox"]
     if (-not $combo) { return }
@@ -384,6 +469,22 @@ function Update-WinUtilISOModifySummary {
             $sync["WPFWin11ISOSummaryBrowserRow"].Visibility = "Visible"
         } else {
             $sync["WPFWin11ISOSummaryBrowserRow"].Visibility = "Collapsed"
+        }
+    }
+    if ($sync["WPFWin11ISOSummaryInstallersRow"]) {
+        $validInstallers = @(
+            @($sync["Win11ISOCustomInstallers"]) |
+                Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } |
+                ForEach-Object { Get-Item -LiteralPath $_ }
+        )
+        if ($validInstallers.Count -gt 0) {
+            $instBytes = [int64](($validInstallers | Measure-Object -Property Length -Sum).Sum)
+            $instSize = Format-WinUtilISOFileSize -Bytes $instBytes
+            $instSuffix = if ($validInstallers.Count -eq 1) { "" } else { "s" }
+            $sync["WPFWin11ISOSummaryInstallersText"].Text = "Bundles $($validInstallers.Count) custom installer$instSuffix ($instSize) to Desktop\Installers (copy-only)"
+            $sync["WPFWin11ISOSummaryInstallersRow"].Visibility = "Visible"
+        } else {
+            $sync["WPFWin11ISOSummaryInstallersRow"].Visibility = "Collapsed"
         }
     }
     if ($sync["WPFWin11ISOEdgeWarning"]) {
@@ -479,6 +580,10 @@ function Invoke-WinUtilISOModify {
         "None"
     }
     $injectDrivers  = $sync["WPFWin11ISOInjectDrivers"].IsChecked -eq $true
+    $customInstallers = @(
+        @($sync["Win11ISOCustomInstallers"]) |
+            Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) }
+    )
 
     if ($removeEdge -and $replacementBrowser -eq "None") {
         Write-WinUtilISOLog -Level "WARN" -Message "Warning: Microsoft Edge removal is enabled with no replacement browser selected. Windows will have no preinstalled web browser."
@@ -509,8 +614,9 @@ function Invoke-WinUtilISOModify {
         BypassHardware      = $bypassHardware
         RemoveEdge          = $removeEdge
         ReplacementBrowser  = $replacementBrowser
+        CustomInstallers    = $customInstallers
     } -ScriptBlock {
-        param($isoPath, $DriveLetter, $WimPath, $workDir, $SelectedWimIndex, $SelectedEditionName, $AutounattendContent, $InjectDrivers, $BypassHardware, $RemoveEdge, $ReplacementBrowser)
+        param($isoPath, $DriveLetter, $WimPath, $workDir, $SelectedWimIndex, $SelectedEditionName, $AutounattendContent, $InjectDrivers, $BypassHardware, $RemoveEdge, $ReplacementBrowser, $CustomInstallers)
 
         Invoke-WPFUIThread -ScriptBlock {
             $sync["WPFWin11ISOModifyButton"].IsEnabled = $false
@@ -522,7 +628,7 @@ function Invoke-WinUtilISOModify {
         $fastOverlay = -not $InjectDrivers
         try {
             Write-WinUtilISOLog "Selected edition: $SelectedEditionName (Index $SelectedWimIndex)"
-            Write-WinUtilISOLog "Options: Drivers=$InjectDrivers, BypassHardware=$BypassHardware, RemoveEdge=$RemoveEdge, Browser=$ReplacementBrowser, FastOverlay=$fastOverlay"
+            Write-WinUtilISOLog "Options: Drivers=$InjectDrivers, BypassHardware=$BypassHardware, RemoveEdge=$RemoveEdge, Browser=$ReplacementBrowser, CustomInstallers=$(@($CustomInstallers).Count), FastOverlay=$fastOverlay"
             Write-WinUtilISOLog "Creating working directory: $workDir"
 
             $sourceImageFileName = Split-Path $WimPath -Leaf
@@ -549,6 +655,13 @@ function Invoke-WinUtilISOModify {
                     Step-WinUtilJob -Status "Downloading & verifying $ReplacementBrowser..." -Percent 40
                 }
 
+                $customInstallerBytes = [int64]((
+                    @($CustomInstallers) |
+                        Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } |
+                        ForEach-Object { (Get-Item -LiteralPath $_).Length } |
+                        Measure-Object -Sum
+                ).Sum)
+
                 $driversInjected = [ref]$false
                 Invoke-WinUtilISOScript -ISOContentsDir $overlayDir `
                     -AutoUnattendXml $AutounattendContent `
@@ -556,6 +669,7 @@ function Invoke-WinUtilISOModify {
                     -BypassHardwareRequirements $BypassHardware `
                     -RemoveEdge $RemoveEdge `
                     -ReplacementBrowser $ReplacementBrowser `
+                    -CustomInstallers $CustomInstallers `
                     -InstallImagePath $WimPath `
                     -InstallImageIndex $SelectedWimIndex `
                     -InstallEditionId $editionId `
@@ -563,18 +677,20 @@ function Invoke-WinUtilISOModify {
                     -DriversInjected $driversInjected
 
                 Save-WinUtilISOOverlayManifest -WorkDir $workDir -Manifest @{
-                    FastOverlay        = $true
-                    SourceIsoPath      = $isoPath
-                    SourceWimFileName  = $sourceImageFileName
-                    OverlayDir         = $overlayDir
-                    ContentsDir        = $null
-                    SelectedWimIndex   = $SelectedWimIndex
-                    EditionId          = $editionId
-                    BypassHardware     = [bool]$BypassHardware
-                    RemoveEdge         = [bool]$RemoveEdge
-                    ReplacementBrowser = $ReplacementBrowser
-                    InjectDrivers      = $false
-                    CreatedAt          = (Get-Date).ToString("o")
+                    FastOverlay          = $true
+                    SourceIsoPath        = $isoPath
+                    SourceWimFileName    = $sourceImageFileName
+                    OverlayDir           = $overlayDir
+                    ContentsDir          = $null
+                    SelectedWimIndex     = $SelectedWimIndex
+                    EditionId            = $editionId
+                    BypassHardware       = [bool]$BypassHardware
+                    RemoveEdge           = [bool]$RemoveEdge
+                    ReplacementBrowser   = $ReplacementBrowser
+                    CustomInstallerCount = @($CustomInstallers).Count
+                    CustomInstallerBytes = $customInstallerBytes
+                    InjectDrivers        = $false
+                    CreatedAt            = (Get-Date).ToString("o")
                 }
 
                 $sync["Win11ISOWorkDir"]     = $workDir
@@ -599,6 +715,13 @@ function Invoke-WinUtilISOModify {
 
                 $editionId = Get-WinUtilImageEditionId -ImagePath $localWim -ImageIndex $SelectedWimIndex -EditionName $SelectedEditionName
                 Write-WinUtilISOLog "Writing autounattend.xml and edition selection..."
+                $customInstallerBytes = [int64]((
+                    @($CustomInstallers) |
+                        Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } |
+                        ForEach-Object { (Get-Item -LiteralPath $_).Length } |
+                        Measure-Object -Sum
+                ).Sum)
+
                 $driversInjected = [ref]$false
                 Invoke-WinUtilISOScript -ISOContentsDir $isoContents `
                     -AutoUnattendXml $AutounattendContent `
@@ -606,6 +729,7 @@ function Invoke-WinUtilISOModify {
                     -BypassHardwareRequirements $BypassHardware `
                     -RemoveEdge $RemoveEdge `
                     -ReplacementBrowser $ReplacementBrowser `
+                    -CustomInstallers $CustomInstallers `
                     -InstallImagePath $localWim `
                     -InstallImageIndex $SelectedWimIndex `
                     -InstallEditionId $editionId `
@@ -624,18 +748,20 @@ function Invoke-WinUtilISOModify {
                 }
 
                 Save-WinUtilISOOverlayManifest -WorkDir $workDir -Manifest @{
-                    FastOverlay        = $false
-                    SourceIsoPath      = $isoPath
-                    SourceWimFileName  = $sourceImageFileName
-                    OverlayDir         = $null
-                    ContentsDir        = $isoContents
-                    SelectedWimIndex   = $SelectedWimIndex
-                    EditionId          = $editionId
-                    BypassHardware     = [bool]$BypassHardware
-                    RemoveEdge         = [bool]$RemoveEdge
-                    ReplacementBrowser = $ReplacementBrowser
-                    InjectDrivers      = [bool]$InjectDrivers
-                    CreatedAt          = (Get-Date).ToString("o")
+                    FastOverlay          = $false
+                    SourceIsoPath        = $isoPath
+                    SourceWimFileName    = $sourceImageFileName
+                    OverlayDir           = $null
+                    ContentsDir          = $isoContents
+                    SelectedWimIndex     = $SelectedWimIndex
+                    EditionId            = $editionId
+                    BypassHardware       = [bool]$BypassHardware
+                    RemoveEdge           = [bool]$RemoveEdge
+                    ReplacementBrowser   = $ReplacementBrowser
+                    CustomInstallerCount = @($CustomInstallers).Count
+                    CustomInstallerBytes = $customInstallerBytes
+                    InjectDrivers        = [bool]$InjectDrivers
+                    CreatedAt            = (Get-Date).ToString("o")
                 }
 
                 Step-WinUtilJob -Status "Dismounting source ISO..." -Percent 80
@@ -843,8 +969,9 @@ function Invoke-WinUtilISOCleanAndReset {
             $sync["Win11ISOImagePath"]   = $null
             $sync["Win11ISODriveLetter"] = $null
             $sync["Win11ISOWimPath"]     = $null
-            $sync["Win11ISOImageInfo"]   = $null
-            $sync["Win11ISOUSBDisks"]    = $null
+            $sync["Win11ISOImageInfo"]       = $null
+            $sync["Win11ISOUSBDisks"]        = $null
+            $sync["Win11ISOCustomInstallers"] = @()
 
             Invoke-WPFUIThread -ScriptBlock {
                 $sync["WPFWin11ISOPath"].Text                    = "No ISO selected..."
@@ -856,6 +983,7 @@ function Invoke-WinUtilISOCleanAndReset {
                 if ($sync["WPFWin11ISOBypassHardware"]) { $sync["WPFWin11ISOBypassHardware"].IsChecked = $false }
                 if ($sync["WPFWin11ISORemoveEdge"]) { $sync["WPFWin11ISORemoveEdge"].IsChecked = $false }
                 if ($sync["WPFWin11ISOBrowserComboBox"] -and $sync["WPFWin11ISOBrowserComboBox"].Items.Count -gt 0) { $sync["WPFWin11ISOBrowserComboBox"].SelectedIndex = 0 }
+                Update-WinUtilISOCustomInstallersSummary
                 Update-WinUtilISOModifySummary
                 $sync["WPFWin11ISOStatusLog"].Text               = "Ready. Please select a Windows 11 ISO to begin."
                 Set-WinUtilISOStep -Step "Select"

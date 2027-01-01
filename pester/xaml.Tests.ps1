@@ -274,6 +274,9 @@ Describe "XAML document" {
             "WPFWin11ISOUSBDriveComboBox",
             "WPFWin11ISORefreshUSBButton",
             "WPFWin11ISOWriteUSBButton",
+            "WPFWin11ISOAddInstallersButton",
+            "WPFWin11ISOClearInstallersButton",
+            "WPFWin11ISOInstallersSummary",
             "WPFWin11ISOStatusLog"
         )
 
@@ -545,7 +548,8 @@ Describe "XAML and sync wiring" {
             "Win11ISOWorkDir",
             "Win11ISOContentsDir",
             "Win11ISOExistingWorkRetryPending",
-            "Win11ISOUSBDisks"
+            "Win11ISOUSBDisks",
+            "Win11ISOCustomInstallers"
         )
         $allowedNames = @($xamlNames + $generatedNames + $dynamicStateNames) | Sort-Object -Unique
         $bracketReferences = @(

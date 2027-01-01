@@ -2218,6 +2218,39 @@
                                                        Margin="0,6,0,0"
                                                        FontSize="{DynamicResource FontSize}"
                                                        Text="Warning: Removing Microsoft Edge with no replacement browser selected will leave Windows without a preinstalled web browser."/>
+                                            <TextBlock Style="{StaticResource Win11StepLabel}"
+                                                       Margin="0,12,0,4"
+                                                       Text="Bundle custom installers (.exe / .msi) (optional):"/>
+                                            <Grid Margin="0,0,0,4">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                </Grid.ColumnDefinitions>
+                                                <Button Grid.Column="0"
+                                                        Name="WPFWin11ISOAddInstallersButton"
+                                                        MinWidth="130"
+                                                        Margin="0,0,8,0"
+                                                        Style="{StaticResource Win11StepButton}"
+                                                        Tag="&#xE710;"
+                                                        Content="Add Files..."
+                                                        ToolTip="Select one or more .exe or .msi installers to copy to Desktop\Installers on the installed Windows 11 system (not auto-executed)."/>
+                                                <Button Grid.Column="1"
+                                                        Name="WPFWin11ISOClearInstallersButton"
+                                                        MinWidth="84"
+                                                        Margin="0,0,10,0"
+                                                        Style="{StaticResource Win11StepButton}"
+                                                        Tag="&#xE74D;"
+                                                        Content="Clear"
+                                                        IsEnabled="False"
+                                                        ToolTip="Remove all selected custom installers from the list."/>
+                                                <TextBlock Grid.Column="2"
+                                                           Name="WPFWin11ISOInstallersSummary"
+                                                           Style="{StaticResource Win11StepBody}"
+                                                           VerticalAlignment="Center"
+                                                           Margin="0"
+                                                           Text="No custom installers selected"/>
+                                            </Grid>
                                         </StackPanel>
                                     </Border>
 
@@ -2246,6 +2279,11 @@
                                             <StackPanel Name="WPFWin11ISOSummaryBrowserRow" Style="{StaticResource Win11SummaryRow}" Visibility="Collapsed">
                                                 <TextBlock Text="&#xE774;" Style="{StaticResource Win11SummaryIcon}"/>
                                                 <TextBlock Name="WPFWin11ISOSummaryBrowserText" Style="{StaticResource Win11StepBody}" Margin="0"
+                                                           Text=""/>
+                                            </StackPanel>
+                                            <StackPanel Name="WPFWin11ISOSummaryInstallersRow" Style="{StaticResource Win11SummaryRow}" Visibility="Collapsed">
+                                                <TextBlock Text="&#xE7B8;" Style="{StaticResource Win11SummaryIcon}"/>
+                                                <TextBlock Name="WPFWin11ISOSummaryInstallersText" Style="{StaticResource Win11StepBody}" Margin="0"
                                                            Text=""/>
                                             </StackPanel>
                                             <StackPanel Style="{StaticResource Win11SummaryRow}">

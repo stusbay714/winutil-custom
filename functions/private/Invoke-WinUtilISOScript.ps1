@@ -379,6 +379,79 @@ function Save-WinUtilISOBrowserInstaller {
     }
 }
 
+function Copy-WinUtilISOCustomInstallers {
+    <#
+    .SYNOPSIS
+        Copies user-selected .exe/.msi installers into $OEM$\$Docs\Public\Desktop\Installers without executing them.
+    #>
+    param (
+        [Parameter(Mandatory)][string]$ContentRoot,
+        [AllowEmptyCollection()][string[]]$InstallerPaths = @(),
+        [scriptblock]$Logger = { param($m) Write-Output $m }
+    )
+
+    $paths = @($InstallerPaths | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
+    if ($paths.Count -eq 0) {
+        return [pscustomobject]@{
+            Count          = 0
+            TotalBytes     = [int64]0
+            DestinationDir = $null
+            Files          = @()
+        }
+    }
+
+    foreach ($sourcePath in $paths) {
+        if (-not (Test-Path -LiteralPath $sourcePath -PathType Leaf)) {
+            throw "Custom installer file not found: '$sourcePath'."
+        }
+        $ext = [System.IO.Path]::GetExtension($sourcePath).ToLowerInvariant()
+        if ($ext -notin @(".exe", ".msi")) {
+            throw "Unsupported custom installer file type '$ext' for '$sourcePath'. Only .exe and .msi files are supported."
+        }
+    }
+
+    $destDir = Join-Path $ContentRoot 'sources\$OEM$\$Docs\Public\Desktop\Installers'
+    New-Item -Path $destDir -ItemType Directory -Force | Out-Null
+
+    $usedNames = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $stagedFiles = [System.Collections.Generic.List[string]]::new()
+    [int64]$totalBytes = 0
+
+    foreach ($sourcePath in $paths) {
+        $fileInfo = Get-Item -LiteralPath $sourcePath
+        $baseName = [System.IO.Path]::GetFileNameWithoutExtension($fileInfo.Name)
+        $ext = $fileInfo.Extension
+        $targetName = $fileInfo.Name
+        $suffix = 2
+
+        while ($usedNames.Contains($targetName) -or (Test-Path -LiteralPath (Join-Path $destDir $targetName))) {
+            $targetName = "$baseName ($suffix)$ext"
+            $suffix++
+        }
+
+        [void]$usedNames.Add($targetName)
+        $destPath = Join-Path $destDir $targetName
+        Copy-Item -LiteralPath $sourcePath -Destination $destPath -Force -ErrorAction Stop
+        $stagedFiles.Add($destPath)
+        $totalBytes += [int64]$fileInfo.Length
+        & $Logger "Bundled custom installer '$targetName' ($([math]::Round($fileInfo.Length / 1MB, 2)) MB) to Desktop\Installers."
+    }
+
+    $sizeDisplay = if ($totalBytes -ge 1GB) {
+        "$([math]::Round($totalBytes / 1GB, 2)) GB"
+    } else {
+        "$([math]::Round($totalBytes / 1MB, 1)) MB"
+    }
+    & $Logger "Staged $($stagedFiles.Count) custom installer(s) ($sizeDisplay total) at '$destDir' (copy-only; not auto-executed)."
+
+    return [pscustomobject]@{
+        Count          = $stagedFiles.Count
+        TotalBytes     = $totalBytes
+        DestinationDir = $destDir
+        Files          = @($stagedFiles)
+    }
+}
+
 function Invoke-WinUtilISOScript {
     <#
     .SYNOPSIS
@@ -399,6 +472,7 @@ function Invoke-WinUtilISOScript {
         [bool]$BypassHardwareRequirements = $false,
         [bool]$RemoveEdge = $false,
         [string]$ReplacementBrowser = "None",
+        [AllowEmptyCollection()][string[]]$CustomInstallers = @(),
         [string]$InstallEditionId = "",
         [string]$InstallImagePath = "",
         [int]$InstallImageIndex = 1,
@@ -1656,6 +1730,10 @@ try {
     $stagedBrowser = $null
     if (-not [string]::IsNullOrWhiteSpace($ReplacementBrowser) -and $ReplacementBrowser -ne "None") {
         $stagedBrowser = Save-WinUtilISOBrowserInstaller -ContentRoot $ISOContentsDir -BrowserId $ReplacementBrowser -Logger $Log
+    }
+
+    if (@($CustomInstallers).Count -gt 0) {
+        Copy-WinUtilISOCustomInstallers -ContentRoot $ISOContentsDir -InstallerPaths $CustomInstallers -Logger $Log | Out-Null
     }
 
     $browserInfo = if ($stagedBrowser) { $stagedBrowser.Browser } else { $null }

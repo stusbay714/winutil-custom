@@ -546,8 +546,17 @@ Version  : <a href="https://github.com/ChrisTitusTech/winutil/releases/tag/$($sy
         $sync["WPFWin11ISOModifySection"].IsSelected = $true
     })
 
+    $sync["Win11ISOCustomInstallers"] = @()
     Initialize-WinUtilISOBrowserOptions
+    Update-WinUtilISOCustomInstallersSummary
     Update-WinUtilISOModifySummary
+
+    $sync["WPFWin11ISOAddInstallersButton"].Add_Click({
+        Invoke-WinUtilISOAddInstallers
+    })
+    $sync["WPFWin11ISOClearInstallersButton"].Add_Click({
+        Invoke-WinUtilISOClearInstallers
+    })
 
     $sync["WPFWin11ISOBypassHardware"].Add_Checked({
         Update-WinUtilISOModifySummary

@@ -1828,4 +1828,135 @@ Describe "Win11 Creator setup media" {
             $script:writeUsbFunction | Should -Match ([regex]::Escape('Clear-WinUtilISOWorkDir -WorkDir $WorkDir'))
         }
     }
+
+    Context "Custom installer bundling" {
+        It "does not create Desktop Installers staging directory when no custom installers are provided" {
+            $contentRoot = Join-Path ([IO.Path]::GetTempPath()) "WinUtilCustomNoop_$([guid]::NewGuid())"
+            try {
+                New-Item -Path $contentRoot -ItemType Directory -Force | Out-Null
+                . $script:isoScriptPath
+                Invoke-WinUtilISOScript -ISOContentsDir $contentRoot `
+                    -AutoUnattendXml (Get-Content -Path $script:autoUnattendPath -Raw) `
+                    -InstallEditionId 'Professional'
+
+                $installersDir = Join-Path $contentRoot 'sources\$OEM$\$Docs\Public\Desktop\Installers'
+                Test-Path -LiteralPath $installersDir | Should -BeFalse
+            } finally {
+                Remove-Item -LiteralPath $contentRoot -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
+
+        It "stages .exe and .msi files, handles duplicate names, validates extensions, and leaves them untouched by FirstLogon" {
+            $tempRoot = Join-Path ([IO.Path]::GetTempPath()) "WinUtilCustomBundle_$([guid]::NewGuid())"
+            $contentRoot = Join-Path $tempRoot 'overlay'
+            $dirA = Join-Path $tempRoot 'dirA'
+            $dirB = Join-Path $tempRoot 'dirB'
+            try {
+                New-Item -Path $contentRoot, $dirA, $dirB -ItemType Directory -Force | Out-Null
+                $exeA = Join-Path $dirA 'app.exe'
+                $msiA = Join-Path $dirA 'tool.msi'
+                $exeB = Join-Path $dirB 'app.exe'
+                $badTxt = Join-Path $dirA 'notes.txt'
+                [IO.File]::WriteAllText($exeA, 'exe-payload-alpha')
+                [IO.File]::WriteAllText($msiA, 'msi-payload-tool')
+                [IO.File]::WriteAllText($exeB, 'exe-payload-beta-longer')
+                [IO.File]::WriteAllText($badTxt, 'not-an-installer')
+
+                . $script:isoScriptPath
+                Invoke-WinUtilISOScript -ISOContentsDir $contentRoot `
+                    -AutoUnattendXml (Get-Content -Path $script:autoUnattendPath -Raw) `
+                    -CustomInstallers @($exeA, $msiA, $exeB) `
+                    -InstallEditionId 'Professional'
+
+                $installersDir = Join-Path $contentRoot 'sources\$OEM$\$Docs\Public\Desktop\Installers'
+                Test-Path -LiteralPath $installersDir | Should -BeTrue
+                [IO.File]::ReadAllText((Join-Path $installersDir 'app.exe')) | Should -Be 'exe-payload-alpha'
+                [IO.File]::ReadAllText((Join-Path $installersDir 'tool.msi')) | Should -Be 'msi-payload-tool'
+                [IO.File]::ReadAllText((Join-Path $installersDir 'app (2).exe')) | Should -Be 'exe-payload-beta-longer'
+
+                # Original source files must remain untouched
+                Test-Path -LiteralPath $exeA | Should -BeTrue
+                Test-Path -LiteralPath $msiA | Should -BeTrue
+                Test-Path -LiteralPath $exeB | Should -BeTrue
+
+                # Unsupported extensions and missing files must fail closed
+                { Copy-WinUtilISOCustomInstallers -ContentRoot $contentRoot -InstallerPaths @($badTxt) } | Should -Throw '*Unsupported custom installer file type*'
+                { Copy-WinUtilISOCustomInstallers -ContentRoot $contentRoot -InstallerPaths @((Join-Path $dirA 'missing.exe')) } | Should -Throw '*not found*'
+
+                # FirstLogon and WinUtil-PostInstall must parse cleanly, never execute Desktop\Installers, and never delete it
+                $firstLogonPath = Join-Path $contentRoot 'sources\$OEM$\$$\Setup\Scripts\FirstLogon.ps1'
+                $postInstallPath = Join-Path $contentRoot 'sources\$OEM$\$$\Setup\Scripts\WinUtil-PostInstall.ps1'
+                foreach ($scriptPath in @($firstLogonPath, $postInstallPath)) {
+                    $tokens = $null; $errs = $null
+                    $null = [System.Management.Automation.Language.Parser]::ParseFile($scriptPath, [ref]$tokens, [ref]$errs)
+                    $errs.Count | Should -Be 0
+                    (Get-Content -LiteralPath $scriptPath -Raw) | Should -Not -Match ([regex]::Escape('Public\Desktop\Installers'))
+                }
+            } finally {
+                Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
+
+        It "accounts for bundled custom installer sizes in the USB pre-wipe capacity check" {
+            $tempRoot = Join-Path ([IO.Path]::GetTempPath()) "WinUtilCustomCap_$([guid]::NewGuid())"
+            $sourceDir = Join-Path $tempRoot 'iso'
+            $overlayDir = Join-Path $tempRoot 'overlay'
+            $instDir = Join-Path $overlayDir 'sources\$OEM$\$Docs\Public\Desktop\Installers'
+            try {
+                New-Item -Path $sourceDir, $instDir -ItemType Directory -Force | Out-Null
+                [IO.File]::WriteAllBytes((Join-Path $sourceDir 'base.bin'), (New-Object byte[] (50MB)))
+                [IO.File]::WriteAllBytes((Join-Path $instDir 'game.exe'), (New-Object byte[] (30MB)))
+
+                . $script:isoUsbWorkflowPath
+                $sizeInfo = Get-WinUtilUSBTotalContentBytes -StreamSource $sourceDir -OverlayDir $overlayDir
+                $sizeInfo.SourceBytes | Should -Be (50MB)
+                $sizeInfo.OverlayBytes | Should -Be (30MB)
+                $sizeInfo.CustomInstallerBytes | Should -Be (30MB)
+                $sizeInfo.TotalBytes | Should -Be (80MB)
+
+                # Disk that fits base ISO (50 MB + 32 MB overhead = 82 MB) but NOT ISO + bundled installer (80 MB + 32 MB = 112 MB)
+                $diskSizeBytes = [int64]100MB
+                { Assert-WinUtilUSBDiskCapacity -DiskNumber 4 -DiskSizeBytes $diskSizeBytes -ContentSizeBytes $sizeInfo.SourceBytes } | Should -Not -Throw
+                { Assert-WinUtilUSBDiskCapacity -DiskNumber 4 -DiskSizeBytes $diskSizeBytes -ContentSizeBytes $sizeInfo.TotalBytes -CustomInstallerBytes $sizeInfo.CustomInstallerBytes } | Should -Throw '*too small*bundled custom installers*'
+
+                $usbText = Get-Content -LiteralPath $script:isoUsbWorkflowPath -Raw
+                $usbText | Should -Match ([regex]::Escape('Get-WinUtilUSBTotalContentBytes'))
+                $usbText.IndexOf('Get-WinUtilUSBTotalContentBytes') | Should -BeLessThan ($usbText.IndexOf('$diskWiped = $true'))
+            } finally {
+                Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
+
+        It "removes staged custom installer copies during Clear-WinUtilISOWorkDir without touching original source files" {
+            . ([scriptblock]::Create((Get-WinUtilFunctionText -Path $script:isoWorkflowPath -FunctionName 'Clear-WinUtilISOWorkDir')))
+            function Write-WinUtilISOLog { param($Message, $Level) }
+
+            $tempRoot = Join-Path ([IO.Path]::GetTempPath()) "WinUtilCustomCleanup_$([guid]::NewGuid())"
+            $origFile = Join-Path $tempRoot 'my_setup.exe'
+            $workDir = Join-Path $tempRoot 'WinUtil_Win11ISO_CustomTest'
+            $stagedDir = Join-Path $workDir 'overlay\sources\$OEM$\$Docs\Public\Desktop\Installers'
+            try {
+                New-Item -Path $stagedDir -ItemType Directory -Force | Out-Null
+                [IO.File]::WriteAllText($origFile, 'original-user-installer')
+                Copy-Item -LiteralPath $origFile -Destination (Join-Path $stagedDir 'my_setup.exe') -Force
+
+                $sync = @{
+                    Win11ISOWorkDir          = $workDir
+                    Win11ISOContentsDir      = (Join-Path $workDir 'overlay')
+                    Win11ISOImagePath        = $null
+                    Win11ISODriveLetter      = 'E:'
+                    Win11ISOWimPath          = 'E:\sources\install.wim'
+                    Win11ISOImageInfo        = @()
+                    Win11ISOCustomInstallers = @($origFile)
+                }
+
+                Clear-WinUtilISOWorkDir -WorkDir $workDir
+                Test-Path -LiteralPath $workDir | Should -BeFalse
+                Test-Path -LiteralPath $origFile | Should -BeTrue
+                [IO.File]::ReadAllText($origFile) | Should -Be 'original-user-installer'
+            } finally {
+                Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
 }

@@ -892,54 +892,275 @@ Retail
 
         $edgeRemovalBlock = if ($RemoveEdge) {
 @'
-    Write-Host 'WinUtil: Attempting best-effort Microsoft Edge removal (preserving EdgeWebView2 & EdgeCore)...'
-    try {
-        New-Item -Path 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdateDev' -Force -ErrorAction SilentlyContinue | Out-Null
-        Set-ItemProperty -Path 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdateDev' -Name 'AllowUninstall' -Value 1 -Type DWord -Force -ErrorAction SilentlyContinue
-        foreach ($uninstallKey in @(
-            'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Microsoft Edge',
-            'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Microsoft Edge'
-        )) {
-            if (Test-Path -LiteralPath $uninstallKey) {
-                Remove-ItemProperty -LiteralPath $uninstallKey -Name 'NoRemove' -ErrorAction SilentlyContinue
-            }
-        }
+    Write-Host '[EdgeRemoval] Starting version-agnostic 3-tier Microsoft Edge removal (preserving WebView2)...'
+    $edgeGuid = '{56EB18F8-B008-4CBD-B6D2-8C97FE7E9062}'
+    $webView2Guid = '{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
+    $tier3Triggered = $false
 
-        $edgeRoots = @(
-            (Join-Path $env:ProgramFiles 'Microsoft\Edge\Application'),
-            (Join-Path ${env:ProgramFiles(x86)} 'Microsoft\Edge\Application')
-        )
-        foreach ($edgeRoot in $edgeRoots) {
-            if (-not $edgeRoot -or -not (Test-Path -LiteralPath $edgeRoot)) { continue }
-            $installers = @(Get-ChildItem -LiteralPath $edgeRoot -Filter 'setup.exe' -Recurse -File -ErrorAction SilentlyContinue |
-                Where-Object {
-                    $_.FullName -match '\\Installer\\setup\.exe$' -and
-                    $_.FullName -notmatch 'EdgeWebView|EdgeCore'
-                })
-            foreach ($installer in $installers) {
-                try {
-                    Start-Process -FilePath $installer.FullName -ArgumentList '--uninstall --system-level --verbose-logging --force-uninstall' -Wait -WindowStyle Hidden -ErrorAction SilentlyContinue
-                } catch {
-                    Write-Host "WinUtil: Warning running Edge uninstaller '$($installer.FullName)': $_"
+    function Find-WinUtilEdgePaths {
+        $roots = @($env:ProgramFiles, ${env:ProgramFiles(x86)}) | Where-Object { $_ } | Select-Object -Unique
+        $exeSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+        $setupSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+
+        foreach ($root in $roots) {
+            $edgeDir = Join-Path $root 'Microsoft\Edge'
+            if (Test-Path -LiteralPath $edgeDir) {
+                foreach ($f in @(Get-ChildItem -LiteralPath $edgeDir -Filter 'msedge.exe' -Recurse -File -ErrorAction SilentlyContinue)) {
+                    if ($f.FullName -notmatch 'EdgeWebView') { [void]$exeSet.Add($f.FullName) }
+                }
+                foreach ($f in @(Get-ChildItem -LiteralPath $edgeDir -Filter 'setup.exe' -Recurse -File -ErrorAction SilentlyContinue)) {
+                    if ($f.FullName -match '\\Installer\\setup\.exe$' -and $f.FullName -notmatch 'EdgeWebView') { [void]$setupSet.Add($f.FullName) }
                 }
             }
         }
 
-        Get-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue |
-            Where-Object { $_.DisplayName -eq 'Microsoft.MicrosoftEdge.Stable' } |
-            ForEach-Object { Remove-AppxProvisionedPackage -Online -PackageName $_.PackageName -ErrorAction SilentlyContinue | Out-Null }
-        Get-AppxPackage -AllUsers -Name 'Microsoft.MicrosoftEdge.Stable' -ErrorAction SilentlyContinue |
-            ForEach-Object { Remove-AppxPackage -AllUsers -Package $_.PackageFullName -ErrorAction SilentlyContinue | Out-Null }
+        foreach ($uninstallRoot in @(
+            'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall',
+            'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall'
+        )) {
+            if (-not (Test-Path -LiteralPath $uninstallRoot)) { continue }
+            foreach ($key in @(Get-ChildItem -LiteralPath $uninstallRoot -ErrorAction SilentlyContinue)) {
+                if ($key.PSChildName -eq $webView2Guid) { continue }
+                $props = Get-ItemProperty -LiteralPath $key.PSPath -ErrorAction SilentlyContinue
+                if (-not $props) { continue }
+                $dispName = [string]$props.DisplayName
+                if (($key.PSChildName -eq 'Microsoft Edge' -or $dispName -like 'Microsoft Edge*') -and $dispName -notlike '*WebView*') {
+                    $installLoc = [string]$props.InstallLocation
+                    if ($installLoc -and (Test-Path -LiteralPath $installLoc) -and $installLoc -notmatch 'EdgeWebView') {
+                        foreach ($f in @(Get-ChildItem -LiteralPath $installLoc -Filter 'msedge.exe' -Recurse -File -ErrorAction SilentlyContinue)) {
+                            if ($f.FullName -notmatch 'EdgeWebView') { [void]$exeSet.Add($f.FullName) }
+                        }
+                        foreach ($f in @(Get-ChildItem -LiteralPath $installLoc -Filter 'setup.exe' -Recurse -File -ErrorAction SilentlyContinue)) {
+                            if ($f.FullName -match '\\Installer\\setup\.exe$' -and $f.FullName -notmatch 'EdgeWebView') { [void]$setupSet.Add($f.FullName) }
+                        }
+                    }
+                    $uninst = [string]$props.UninstallString
+                    if ($uninst -match '"?([^"]+?\\Installer\\setup\.exe)"?' -and $Matches[1] -notmatch 'EdgeWebView' -and (Test-Path -LiteralPath $Matches[1])) {
+                        [void]$setupSet.Add($Matches[1])
+                    }
+                }
+            }
+        }
 
+        return [pscustomobject]@{
+            MsEdgeExes = @($exeSet)
+            SetupExes  = @($setupSet)
+        }
+    }
+
+    function Stop-WinUtilEdgeProcesses {
+        foreach ($procName in @('msedge', 'MicrosoftEdgeUpdate', 'MicrosoftEdgeSetup', 'elevation_service')) {
+            Get-Process -Name $procName -ErrorAction SilentlyContinue | ForEach-Object {
+                try {
+                    if ($_.Path -and $_.Path -match 'EdgeWebView') { return }
+                    Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
+                } catch {}
+            }
+        }
+    }
+
+    try {
+        Stop-WinUtilEdgeProcesses
+        $discovered = Find-WinUtilEdgePaths
+        Write-Host ("[EdgeRemoval][Discovery] Found {0} msedge.exe and {1} setup.exe binary(ies)." -f $discovered.MsEdgeExes.Count, $discovered.SetupExes.Count)
+
+        # ---- Tier 1: Official Uninstaller + Dynamic Policy Unlock ----
+        Write-Host '[EdgeRemoval][Tier 1] Unlocking Edge uninstall policies and running official uninstaller...'
+        $regionPolicyPath = Join-Path $env:SystemRoot 'System32\IntegratedServicesRegionPolicySet.json'
+        $regionPolicyBackup = "$regionPolicyPath.winutil.bak"
+        $regionPolicyModified = $false
+        $legacyStubPath = Join-Path $env:SystemRoot 'SystemApps\Microsoft.MicrosoftEdge_8wekyb3d8bbwe\MicrosoftEdge.exe'
+        $createdLegacyStub = $false
+
+        try {
+            foreach ($devKey in @(
+                'HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdateDev',
+                'HKLM:\SOFTWARE\Microsoft\EdgeUpdateDev'
+            )) {
+                New-Item -Path $devKey -Force -ErrorAction SilentlyContinue | Out-Null
+                Set-ItemProperty -Path $devKey -Name 'AllowUninstall' -Value 1 -Type DWord -Force -ErrorAction SilentlyContinue
+            }
+
+            foreach ($csKey in @(
+                "HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\ClientState\$edgeGuid",
+                "HKLM:\SOFTWARE\Microsoft\EdgeUpdate\ClientState\$edgeGuid"
+            )) {
+                New-Item -Path $csKey -Force -ErrorAction SilentlyContinue | Out-Null
+                Set-ItemProperty -Path $csKey -Name 'AllowUninstall' -Value 1 -Type DWord -Force -ErrorAction SilentlyContinue
+                Remove-ItemProperty -LiteralPath $csKey -Name 'NoRemove' -ErrorAction SilentlyContinue
+            }
+
+            foreach ($uninstallRoot in @(
+                'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall',
+                'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall'
+            )) {
+                if (-not (Test-Path -LiteralPath $uninstallRoot)) { continue }
+                foreach ($key in @(Get-ChildItem -LiteralPath $uninstallRoot -ErrorAction SilentlyContinue)) {
+                    if ($key.PSChildName -eq $webView2Guid) { continue }
+                    $props = Get-ItemProperty -LiteralPath $key.PSPath -ErrorAction SilentlyContinue
+                    $dispName = if ($props) { [string]$props.DisplayName } else { '' }
+                    if (($key.PSChildName -eq 'Microsoft Edge' -or $dispName -like 'Microsoft Edge*') -and $dispName -notlike '*WebView*') {
+                        Remove-ItemProperty -LiteralPath $key.PSPath -Name 'NoRemove' -ErrorAction SilentlyContinue
+                    }
+                }
+            }
+
+            if (-not (Test-Path -LiteralPath $legacyStubPath)) {
+                New-Item -Path $legacyStubPath -ItemType File -Force -ErrorAction SilentlyContinue | Out-Null
+                $createdLegacyStub = (Test-Path -LiteralPath $legacyStubPath)
+            }
+
+            if (Test-Path -LiteralPath $regionPolicyPath) {
+                try {
+                    Copy-Item -LiteralPath $regionPolicyPath -Destination $regionPolicyBackup -Force -ErrorAction Stop
+                    & takeown.exe /f $regionPolicyPath /a 2>&1 | Out-Null
+                    & icacls.exe $regionPolicyPath /grant '*S-1-5-32-544:F' 2>&1 | Out-Null
+                    $policyJson = Get-Content -LiteralPath $regionPolicyPath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+                    $updatedEntries = 0
+                    foreach ($entry in @($policyJson.policies)) {
+                        $commentText = [string]$entry.'$comment'
+                        $entryGuid = [string]$entry.guid
+                        if ($commentText -match 'Edge is uninstallable' -or $entryGuid -eq '{1bca278a-5d11-4acf-ad2f-f9ab6d7f93a6}') {
+                            if ($entry.defaultState -ne 'enabled') {
+                                $entry.defaultState = 'enabled'
+                                $updatedEntries++
+                            }
+                        }
+                    }
+                    if ($updatedEntries -gt 0) {
+                        $jsonText = $policyJson | ConvertTo-Json -Depth 20
+                        [System.IO.File]::WriteAllText($regionPolicyPath, $jsonText, [System.Text.UTF8Encoding]::new($false))
+                        $regionPolicyModified = $true
+                        Write-Host "[EdgeRemoval][Tier 1] Unlocked $updatedEntries policy entry(ies) in IntegratedServicesRegionPolicySet.json."
+                    } else {
+                        Write-Host '[EdgeRemoval][Tier 1] IntegratedServicesRegionPolicySet.json already allows Edge uninstall (no changes needed).'
+                    }
+                } catch {
+                    Write-Host "[EdgeRemoval][Tier 1] Warning: could not unlock IntegratedServicesRegionPolicySet.json: $_"
+                }
+            }
+
+            foreach ($setupExe in $discovered.SetupExes) {
+                if ($setupExe -match 'EdgeWebView') { continue }
+                try {
+                    $proc = Start-Process -FilePath $setupExe -ArgumentList '--uninstall --system-level --verbose-logging --force-uninstall --delete-profile' -Wait -PassThru -WindowStyle Hidden -ErrorAction Stop
+                    Write-Host "[EdgeRemoval][Tier 1] Ran '$setupExe' -> ExitCode=$($proc.ExitCode)"
+                } catch {
+                    Write-Host "[EdgeRemoval][Tier 1] Warning running '$setupExe': $_"
+                }
+            }
+        } finally {
+            if ($regionPolicyModified -and (Test-Path -LiteralPath $regionPolicyBackup)) {
+                try {
+                    Copy-Item -LiteralPath $regionPolicyBackup -Destination $regionPolicyPath -Force -ErrorAction Stop
+                    Write-Host '[EdgeRemoval][Tier 1] Restored original IntegratedServicesRegionPolicySet.json from backup.'
+                } catch {
+                    Write-Host "[EdgeRemoval][Tier 1] Warning restoring IntegratedServicesRegionPolicySet.json: $_"
+                }
+            }
+            if (Test-Path -LiteralPath $regionPolicyBackup) {
+                Remove-Item -LiteralPath $regionPolicyBackup -Force -ErrorAction SilentlyContinue
+            }
+            if ($createdLegacyStub -and (Test-Path -LiteralPath $legacyStubPath)) {
+                Remove-Item -LiteralPath $legacyStubPath -Force -ErrorAction SilentlyContinue
+            }
+        }
+
+        Stop-WinUtilEdgeProcesses
+        $afterTier1 = Find-WinUtilEdgePaths
+        Write-Host ("[EdgeRemoval][Tier 1] Remaining msedge.exe count: {0}" -f $afterTier1.MsEdgeExes.Count)
+
+        # ---- Tier 2: AppX / Provisioned Package Cleanup (excluding WebView2) ----
+        Write-Host '[EdgeRemoval][Tier 2] Cleaning up Edge AppX/provisioned packages (excluding WebView)...'
+        $provRemoved = 0
+        foreach ($pkg in @(Get-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -like '*MicrosoftEdge*' -and $_.DisplayName -notlike '*WebView*' })) {
+            try {
+                Remove-AppxProvisionedPackage -Online -PackageName $pkg.PackageName -ErrorAction SilentlyContinue | Out-Null
+                $provRemoved++
+            } catch {}
+        }
+        $appxRemoved = 0
+        foreach ($pkg in @(Get-AppxPackage -AllUsers -ErrorAction SilentlyContinue | Where-Object { $_.Name -like '*MicrosoftEdge*' -and $_.Name -notlike '*WebView*' })) {
+            try {
+                Remove-AppxPackage -AllUsers -Package $pkg.PackageFullName -ErrorAction SilentlyContinue | Out-Null
+                $appxRemoved++
+            } catch {}
+        }
+        Write-Host "[EdgeRemoval][Tier 2] Removed $provRemoved provisioned and $appxRemoved installed Edge AppX package(s)."
+
+        Stop-WinUtilEdgeProcesses
+        $afterTier2 = Find-WinUtilEdgePaths
+        Write-Host ("[EdgeRemoval][Tier 2] Remaining msedge.exe count: {0}" -f $afterTier2.MsEdgeExes.Count)
+
+        # ---- Tier 3: Surgical Fallback (ONLY if msedge.exe still exists) ----
+        if ($afterTier2.MsEdgeExes.Count -gt 0) {
+            $tier3Triggered = $true
+            Write-Host '[EdgeRemoval][Tier 3] Triggered: msedge.exe still present after Tier 1 & Tier 2.'
+            Stop-WinUtilEdgeProcesses
+
+            foreach ($svcName in @('edgeupdate', 'edgeupdatem', 'MicrosoftEdgeElevationService')) {
+                try {
+                    Stop-Service -Name $svcName -Force -ErrorAction SilentlyContinue
+                    Set-Service -Name $svcName -StartupType Disabled -ErrorAction SilentlyContinue
+                } catch {}
+            }
+
+            foreach ($task in @(Get-ScheduledTask -TaskName 'MicrosoftEdgeUpdateTaskMachine*' -ErrorAction SilentlyContinue)) {
+                try {
+                    Unregister-ScheduledTask -TaskName $task.TaskName -TaskPath $task.TaskPath -Confirm:$false -ErrorAction SilentlyContinue
+                } catch {}
+            }
+
+            foreach ($root in (@($env:ProgramFiles, ${env:ProgramFiles(x86)}) | Where-Object { $_ } | Select-Object -Unique)) {
+                foreach ($sub in @('Microsoft\Edge', 'Microsoft\EdgeCore')) {
+                    $targetDir = Join-Path $root $sub
+                    # Hard guard: NEVER touch EdgeWebView or WebView2 Runtime GUID
+                    if ($targetDir -match 'EdgeWebView' -or $targetDir -match [regex]::Escape($webView2Guid)) { continue }
+                    if (Test-Path -LiteralPath $targetDir) {
+                        try {
+                            & takeown.exe /f $targetDir /r /a /d y 2>&1 | Out-Null
+                            & icacls.exe $targetDir /grant '*S-1-5-32-544:F' /t /c /q 2>&1 | Out-Null
+                            Remove-Item -LiteralPath $targetDir -Recurse -Force -ErrorAction SilentlyContinue
+                            Write-Host "[EdgeRemoval][Tier 3] Removed directory '$targetDir'."
+                        } catch {
+                            Write-Host "[EdgeRemoval][Tier 3] Warning removing '$targetDir': $_"
+                        }
+                    }
+                }
+            }
+
+            foreach ($uninstallRoot in @(
+                'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall',
+                'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall'
+            )) {
+                if (-not (Test-Path -LiteralPath $uninstallRoot)) { continue }
+                foreach ($key in @(Get-ChildItem -LiteralPath $uninstallRoot -ErrorAction SilentlyContinue)) {
+                    if ($key.PSChildName -eq $webView2Guid) { continue }
+                    $props = Get-ItemProperty -LiteralPath $key.PSPath -ErrorAction SilentlyContinue
+                    $dispName = if ($props) { [string]$props.DisplayName } else { '' }
+                    if (($key.PSChildName -eq 'Microsoft Edge' -or $dispName -like 'Microsoft Edge*') -and $dispName -notlike '*WebView*') {
+                        Remove-Item -LiteralPath $key.PSPath -Recurse -Force -ErrorAction SilentlyContinue
+                    }
+                }
+            }
+        } else {
+            Write-Host '[EdgeRemoval][Tier 3] Skipped: msedge.exe already removed by Tier 1/2.'
+        }
+
+        # ---- Reinstall Prevention (scoped to Edge GUID only; preserves WebView2) ----
         Set-WinUtilRegistryValue 'HKLM\SOFTWARE\Microsoft\EdgeUpdate' 'DoNotUpdateToEdgeWithChromium' 'REG_DWORD' '1'
-        Set-WinUtilRegistryValue 'HKLM\SOFTWARE\Microsoft\EdgeUpdate' 'InstallDefault' 'REG_DWORD' '0'
-        Set-WinUtilRegistryValue 'HKLM\SOFTWARE\Microsoft\EdgeUpdate' 'Install{56EB18F8-B008-4CBD-B6D2-8C97FE7E9062}' 'REG_DWORD' '0'
+        Set-WinUtilRegistryValue 'HKLM\SOFTWARE\Microsoft\EdgeUpdate' "Install$edgeGuid" 'REG_DWORD' '0'
+        Set-WinUtilRegistryValue 'HKLM\SOFTWARE\Policies\Microsoft\EdgeUpdate' "Install$edgeGuid" 'REG_DWORD' '0'
+        Set-WinUtilRegistryValue 'HKLM\SOFTWARE\Policies\Microsoft\EdgeUpdate' "Update$edgeGuid" 'REG_DWORD' '0'
 
+        # ---- Leftover Shortcuts & Clean Taskbar Layout ----
         foreach ($lnk in @(
             'C:\Users\Public\Desktop\Microsoft Edge.lnk',
-            (Join-Path $env:USERPROFILE 'Desktop\Microsoft Edge.lnk')
+            (Join-Path $env:USERPROFILE 'Desktop\Microsoft Edge.lnk'),
+            (Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\Microsoft Edge.lnk'),
+            (Join-Path $env:AppData 'Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar\Microsoft Edge.lnk')
         )) {
-            if (Test-Path -LiteralPath $lnk) {
+            if ($lnk -and (Test-Path -LiteralPath $lnk)) {
                 Remove-Item -LiteralPath $lnk -Force -ErrorAction SilentlyContinue
             }
         }
@@ -964,9 +1185,16 @@ Retail
             '</LayoutModificationTemplate>'
         ) -join "`r`n"
         [System.IO.File]::WriteAllText((Join-Path $shellLayoutDir 'LayoutModification.xml'), $cleanLayout, [System.Text.UTF8Encoding]::new($false))
-        Write-Host 'WinUtil: Best-effort Edge removal step completed.'
+
+        # ---- Final Diagnostics Verification ----
+        $finalCheck = Find-WinUtilEdgePaths
+        $msedgeAbsent = ($finalCheck.MsEdgeExes.Count -eq 0)
+        $webView2DirExists = (Test-Path -LiteralPath (Join-Path ${env:ProgramFiles(x86)} 'Microsoft\EdgeWebView')) -or (Test-Path -LiteralPath (Join-Path $env:ProgramFiles 'Microsoft\EdgeWebView'))
+        $webView2RegExists = (Test-Path -LiteralPath "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\$webView2Guid") -or (Test-Path -LiteralPath "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\$webView2Guid")
+        $webView2Intact = ($webView2DirExists -or $webView2RegExists)
+        Write-Host "[EdgeRemoval][Summary] Tier3Triggered=$tier3Triggered | msedgeAbsent=$msedgeAbsent | WebView2Intact=$webView2Intact"
     } catch {
-        Write-Host "WinUtil: Warning during Edge removal (non-fatal): $_"
+        Write-Host "[EdgeRemoval] Warning during Edge removal (non-fatal): $_"
     }
 '@
         } else {

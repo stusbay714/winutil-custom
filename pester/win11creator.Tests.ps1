@@ -698,7 +698,7 @@ Describe "Win11 Creator setup media" {
         }
     }
 
-    It "generates valid Edge removal script that preserves EdgeWebView2 and EdgeCore" {
+    It "generates valid 3-tier Edge removal script that preserves WebView2" {
         $contentRoot = Join-Path ([IO.Path]::GetTempPath()) "WinUtilIsoEdgeRemoval_$([guid]::NewGuid())"
         try {
             New-Item -Path $contentRoot -ItemType Directory -Force | Out-Null
@@ -712,10 +712,36 @@ Describe "Win11 Creator setup media" {
 
             $postInstall = Join-Path $contentRoot 'sources\$OEM$\$$\Setup\Scripts\WinUtil-PostInstall.ps1'
             $text = Get-Content -LiteralPath $postInstall -Raw
-            $text | Should -Match ([regex]::Escape('EdgeWebView|EdgeCore'))
+
+            # All 3 tiers + diagnostics summary
+            $text | Should -Match ([regex]::Escape('[EdgeRemoval][Tier 1]'))
+            $text | Should -Match ([regex]::Escape('[EdgeRemoval][Tier 2]'))
+            $text | Should -Match ([regex]::Escape('[EdgeRemoval][Tier 3]'))
+            $text | Should -Match ([regex]::Escape('[EdgeRemoval][Summary]'))
+
+            # Tier 1: dynamic policy unlock + backup/restore + exit-code logging
+            $text | Should -Match ([regex]::Escape('IntegratedServicesRegionPolicySet.json'))
+            $text | Should -Match ([regex]::Escape('ExitCode=$($proc.ExitCode)'))
+            $text | Should -Match ([regex]::Escape('-PassThru'))
+            $text | Should -Match ([regex]::Escape('Restored original IntegratedServicesRegionPolicySet.json'))
+
+            # Tier 2: wildcard AppX cleanup excluding WebView
+            $text | Should -Match ([regex]::Escape("-like '*MicrosoftEdge*' -and"))
+            $text | Should -Match ([regex]::Escape("-notlike '*WebView*'"))
+
+            # Tier 3: conditional trigger, Edge-only services/tasks, surgical Edge+EdgeCore removal
+            $text | Should -Match ([regex]::Escape('if ($afterTier2.MsEdgeExes.Count -gt 0)'))
+            $text | Should -Match ([regex]::Escape("'edgeupdate', 'edgeupdatem', 'MicrosoftEdgeElevationService'"))
+            $text | Should -Match ([regex]::Escape('MicrosoftEdgeUpdateTaskMachine*'))
+            $text | Should -Match ([regex]::Escape("'Microsoft\Edge', 'Microsoft\EdgeCore'"))
+
+            # Hard guardrails preserving WebView2 runtime
+            $text | Should -Match ([regex]::Escape('{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'))
+            $text | Should -Match ([regex]::Escape('EdgeWebView'))
             $text | Should -Match ([regex]::Escape('DoNotUpdateToEdgeWithChromium'))
+            $text | Should -Match ([regex]::Escape('{56EB18F8-B008-4CBD-B6D2-8C97FE7E9062}'))
+            $text | Should -Not -Match ([regex]::Escape("'InstallDefault'"))
             $text | Should -Match ([regex]::Escape('LayoutModification.xml'))
-            $text | Should -Match ([regex]::Escape('try {'))
 
             $tokens = $null
             $errs = $null

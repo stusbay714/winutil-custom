@@ -8,8 +8,8 @@ function Get-WinUtilISOConstants {
         UefiNtfsImageSha256   = "72683fa1250eeea772d3399277b434d4e55ba8dd0dc926e52d817e701fc2eb9e"
         UsbRobocopyThreads    = [int]8
         GptBasicDataGuid      = "{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}"
-        GptPreWriteAttributes = "0xC000000000000000"
-        GptLockedAttributes   = "0xD000000000000000"
+        GptPreWriteAttributes = "0x8000000000000000"
+        GptLockedAttributes   = "0x8000000000000000"
     }
 }
 
@@ -680,6 +680,7 @@ function Invoke-WinUtilISOWriteUSB {
                 "exit"
             ) | Set-Content -Path $dpAttr -Encoding ASCII
             diskpart /s $dpAttr | Where-Object { $_ -match '\S' } | ForEach-Object { Write-WinUtilISOLog "  diskpart: $_" }
+            Update-Disk -Number $DiskNumber
             Write-WinUtilISOLog "Partition $($uefiPart.PartitionNumber) locked with GPT attributes $($constants.GptLockedAttributes) (no drive letter)."
 
             # Capacity check before copy

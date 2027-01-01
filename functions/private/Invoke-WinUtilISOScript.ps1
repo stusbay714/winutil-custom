@@ -379,6 +379,25 @@ function Save-WinUtilISOBrowserInstaller {
     }
 }
 
+function Resolve-WinUtilISOVietnameseMode {
+    <#
+    .SYNOPSIS
+        Normalizes the Vietnamese language & Telex keyboard selector value to an internal mode token.
+    #>
+    param (
+        [string]$Option = "None (Default)"
+    )
+
+    switch ($Option) {
+        { [string]::IsNullOrWhiteSpace($_) -or $_ -in @("None", "None (Default)") } { return "None" }
+        { $_ -in @("TelexOnly", "Vietnamese Telex keyboard only") } { return "TelexOnly" }
+        { $_ -in @("FullPack", "Full Vietnamese language pack + Telex") } { return "FullPack" }
+        default {
+            throw "Unsupported Vietnamese language/keyboard option: '$Option'."
+        }
+    }
+}
+
 function Copy-WinUtilISOCustomInstallers {
     <#
     .SYNOPSIS
@@ -472,6 +491,7 @@ function Invoke-WinUtilISOScript {
         [bool]$BypassHardwareRequirements = $false,
         [bool]$RemoveEdge = $false,
         [string]$ReplacementBrowser = "None",
+        [string]$VietnameseOption = "None (Default)",
         [AllowEmptyCollection()][string[]]$CustomInstallers = @(),
         [string]$InstallEditionId = "",
         [string]$InstallImagePath = "",
@@ -940,6 +960,7 @@ Retail
             [bool]$BypassHardwareRequirements = $false,
             [bool]$RemoveEdge = $false,
             [pscustomobject]$BrowserInfo = $null,
+            [string]$VietnameseOption = "None (Default)",
             [scriptblock]$Logger
         )
 
@@ -1654,12 +1675,189 @@ try {
 } catch {}
 '@
 
+        $vietnameseMode = Resolve-WinUtilISOVietnameseMode -Option $VietnameseOption
+        if ($vietnameseMode -eq 'TelexOnly') {
+            $userOnceFile = $xmlDoc.SelectSingleNode('//sg:File[@path="C:\Windows\Setup\Scripts\UserOnce.ps1"]', $nsMgr)
+            if ($userOnceFile) {
+                $userOnceTelexBlock = @'
+# WinUtil: Add Vietnamese Telex keyboard only (preserves base display language and system locale).
+try {
+    $viTelexTip = '042A:{C2CB2CF0-AF47-413E-9780-8BC3A3C16068}{5FB02EC5-0A77-4684-B4FA-DEF8A2195628}';
+    $viLegacyLayout = '042A:0000042A';
+    $viNumberKeyTip = '042A:{C2CB2CF0-AF47-413E-9780-8BC3A3C16068}{591AE943-56BE-48F6-8966-06B43915CC5A}';
+    $langList = Get-WinUserLanguageList;
+    $viLang = $langList | Where-Object { $_.LanguageTag -eq 'vi-VN' } | Select-Object -First 1;
+    if (-not $viLang) {
+        $newViList = New-WinUserLanguageList -Language 'vi-VN';
+        $viLang = $newViList[0];
+        $langList.Add($viLang);
+    }
+    foreach ($tipToRemove in @($viLegacyLayout, $viNumberKeyTip)) {
+        [void]$viLang.InputMethodTips.Remove($tipToRemove);
+    }
+    $extraTips = @($viLang.InputMethodTips | Where-Object { $_ -ne $viTelexTip });
+    foreach ($extraTip in $extraTips) {
+        [void]$viLang.InputMethodTips.Remove($extraTip);
+    }
+    if (-not $viLang.InputMethodTips.Contains($viTelexTip)) {
+        $viLang.InputMethodTips.Add($viTelexTip);
+    }
+    Set-WinUserLanguageList -LanguageList $langList -Force;
+} catch {
+    Write-Warning "WinUtil: Could not configure Vietnamese Telex keyboard: $($_.Exception.Message)";
+}
+'@
+                $userOnceBody = $userOnceFile.InnerText
+                $completionMatch = [regex]::Match($userOnceBody, '(?m)^(\s*\$completionDir\s*=)')
+                if ($completionMatch.Success) {
+                    $userOnceBody = $userOnceBody.Substring(0, $completionMatch.Index) + $userOnceTelexBlock + "`r`n`r`n" + $userOnceBody.Substring($completionMatch.Index)
+                } else {
+                    $userOnceBody = "$userOnceBody`r`n`r`n$userOnceTelexBlock"
+                }
+                $userOnceFile.InnerText = $userOnceBody
+            }
+            $null = & $Logger 'Configured Vietnamese Telex keyboard only (vi-VN) in UserOnce.ps1.'
+        }
+
+        $firstLogonVietnameseBlock = if ($vietnameseMode -eq 'TelexOnly') {
+            @'
+# WinUtil: Mirror Vietnamese Telex keyboard settings and log status.
+try {
+    if (Get-Command Copy-UserInternationalSettingsToSystem -ErrorAction SilentlyContinue) {
+        Copy-UserInternationalSettingsToSystem -WelcomeScreen $true -NewUser $true -ErrorAction SilentlyContinue;
+    }
+    [System.IO.File]::AppendAllText(
+        'C:\Windows\Setup\Scripts\WinUtil-PostInstall.log',
+        "[Vietnamese][TelexOnly] Configured vi-VN Telex keyboard (042A:{C2CB2CF0-AF47-413E-9780-8BC3A3C16068}{5FB02EC5-0A77-4684-B4FA-DEF8A2195628}) and preserved base display language.`r`n",
+        [System.Text.UTF8Encoding]::new($false)
+    );
+} catch {
+    try {
+        [System.IO.File]::AppendAllText(
+            'C:\Windows\Setup\Scripts\WinUtil-PostInstall.log',
+            "[Vietnamese][TelexOnly] Warning: $($_.Exception.Message)`r`n",
+            [System.Text.UTF8Encoding]::new($false)
+        );
+    } catch {}
+}
+'@
+        } elseif ($vietnameseMode -eq 'FullPack') {
+            $null = & $Logger 'Configured full Vietnamese language pack (vi-VN) + Telex with offline fallback in FirstLogon.ps1.'
+            @'
+# WinUtil: Full Vietnamese language pack (vi-VN) + Telex keyboard with graceful offline fallback.
+function Write-WinUtilVietnameseLog([string]$Line) {
+    try {
+        [System.IO.File]::AppendAllText(
+            'C:\Windows\Setup\Scripts\WinUtil-PostInstall.log',
+            "$Line`r`n",
+            [System.Text.UTF8Encoding]::new($false)
+        );
+    } catch {}
+}
+
+function Set-WinUtilVietnameseTelexLanguageList([bool]$MakePrimary) {
+    $viTelexTip = '042A:{C2CB2CF0-AF47-413E-9780-8BC3A3C16068}{5FB02EC5-0A77-4684-B4FA-DEF8A2195628}';
+    $viLegacyLayout = '042A:0000042A';
+    $viNumberKeyTip = '042A:{C2CB2CF0-AF47-413E-9780-8BC3A3C16068}{591AE943-56BE-48F6-8966-06B43915CC5A}';
+    $langList = Get-WinUserLanguageList;
+    $viLang = $langList | Where-Object { $_.LanguageTag -eq 'vi-VN' } | Select-Object -First 1;
+    if (-not $viLang) {
+        $newViList = New-WinUserLanguageList -Language 'vi-VN';
+        $viLang = $newViList[0];
+        if (-not $MakePrimary) {
+            $langList.Add($viLang);
+        }
+    }
+    foreach ($tipToRemove in @($viLegacyLayout, $viNumberKeyTip)) {
+        [void]$viLang.InputMethodTips.Remove($tipToRemove);
+    }
+    $extraTips = @($viLang.InputMethodTips | Where-Object { $_ -ne $viTelexTip });
+    foreach ($extraTip in $extraTips) {
+        [void]$viLang.InputMethodTips.Remove($extraTip);
+    }
+    if (-not $viLang.InputMethodTips.Contains($viTelexTip)) {
+        $viLang.InputMethodTips.Add($viTelexTip);
+    }
+    if ($MakePrimary) {
+        $reordered = New-Object 'System.Collections.Generic.List[Microsoft.InternationalSettings.Commands.WinUserLanguage]';
+        $reordered.Add($viLang);
+        foreach ($item in $langList) {
+            if ($item.LanguageTag -ne 'vi-VN') {
+                $reordered.Add($item);
+            }
+        }
+        Set-WinUserLanguageList -LanguageList $reordered -Force;
+    } else {
+        Set-WinUserLanguageList -LanguageList $langList -Force;
+    }
+}
+
+try {
+    $hasInstallLanguage = [bool](Get-Command Install-Language -ErrorAction SilentlyContinue);
+    $isOnline = $false;
+    $fallbackReason = '';
+
+    if (-not $hasInstallLanguage) {
+        $fallbackReason = 'Install-Language cmdlet not available';
+    } else {
+        try {
+            $null = Invoke-WebRequest -Uri 'http://www.msftconnecttest.com/connecttest.txt' -UseBasicParsing -TimeoutSec 10 -ErrorAction Stop;
+            $isOnline = $true;
+        } catch {
+            $fallbackReason = "No internet connectivity ($($_.Exception.Message))";
+        }
+    }
+
+    if ($hasInstallLanguage -and $isOnline) {
+        try {
+            Start-Service -Name 'wuauserv' -ErrorAction SilentlyContinue;
+            Install-Language -Language 'vi-VN' -ErrorAction Stop;
+            Set-WinUtilVietnameseTelexLanguageList -MakePrimary $true;
+            if (Get-Command Set-SystemPreferredUILanguage -ErrorAction SilentlyContinue) {
+                Set-SystemPreferredUILanguage -Language 'vi-VN' -ErrorAction SilentlyContinue;
+            }
+            if (Get-Command Set-WinUILanguageOverride -ErrorAction SilentlyContinue) {
+                Set-WinUILanguageOverride -Language 'vi-VN' -ErrorAction SilentlyContinue;
+            }
+            if (Get-Command Copy-UserInternationalSettingsToSystem -ErrorAction SilentlyContinue) {
+                Copy-UserInternationalSettingsToSystem -WelcomeScreen $true -NewUser $true -ErrorAction SilentlyContinue;
+            }
+            Write-WinUtilVietnameseLog '[Vietnamese][FullPack] Installed vi-VN language pack, set vi-VN display language, and configured Vietnamese Telex keyboard.';
+        } catch {
+            $fallbackReason = "Install-Language failed ($($_.Exception.Message))";
+            Write-WinUtilVietnameseLog "[Vietnamese][FullPack] Fallback to Telex-only ($fallbackReason).";
+            Set-WinUtilVietnameseTelexLanguageList -MakePrimary $false;
+            if (Get-Command Copy-UserInternationalSettingsToSystem -ErrorAction SilentlyContinue) {
+                Copy-UserInternationalSettingsToSystem -WelcomeScreen $true -NewUser $true -ErrorAction SilentlyContinue;
+            }
+        }
+    } else {
+        Write-WinUtilVietnameseLog "[Vietnamese][FullPack] Fallback to Telex-only ($fallbackReason).";
+        Set-WinUtilVietnameseTelexLanguageList -MakePrimary $false;
+        if (Get-Command Copy-UserInternationalSettingsToSystem -ErrorAction SilentlyContinue) {
+            Copy-UserInternationalSettingsToSystem -WelcomeScreen $true -NewUser $true -ErrorAction SilentlyContinue;
+        }
+    }
+} catch {
+    Write-WinUtilVietnameseLog "[Vietnamese][FullPack] Warning (non-fatal): $($_.Exception.Message)";
+}
+'@
+        } else {
+            ""
+        }
+
+        $firstLogonInsertBlock = if ($firstLogonVietnameseBlock) {
+            "$firstLogonVietnameseBlock`r`n`r`n$finalCleanupBlock"
+        } else {
+            $finalCleanupBlock
+        }
+
         $firstLogonBody = "& 'C:\Windows\Setup\Scripts\WinUtil-PostInstall.ps1';`r`n`r`n$($firstLogonFile.InnerText.Trim())"
         $restartMatch = [regex]::Match($firstLogonBody, '(?m)^(\s*Restart-Computer\s+-Force;\s*)$')
         if ($restartMatch.Success) {
-            $firstLogonBody = $firstLogonBody.Substring(0, $restartMatch.Index) + $finalCleanupBlock + "`r`n" + $firstLogonBody.Substring($restartMatch.Index)
+            $firstLogonBody = $firstLogonBody.Substring(0, $restartMatch.Index) + $firstLogonInsertBlock + "`r`n" + $firstLogonBody.Substring($restartMatch.Index)
         } else {
-            $firstLogonBody = "$firstLogonBody`r`n`r`n$finalCleanupBlock"
+            $firstLogonBody = "$firstLogonBody`r`n`r`n$firstLogonInsertBlock"
         }
         $firstLogonFile.InnerText = $firstLogonBody
 
@@ -1743,6 +1941,7 @@ try {
         -BypassHardwareRequirements $BypassHardwareRequirements `
         -RemoveEdge $RemoveEdge `
         -BrowserInfo $browserInfo `
+        -VietnameseOption $VietnameseOption `
         -Logger $Log
     $unattendPath = Join-Path $ISOContentsDir "autounattend.xml"
     [System.IO.File]::WriteAllText($unattendPath, $preparedAutoUnattendXml, [System.Text.UTF8Encoding]::new($false))

@@ -1959,4 +1959,128 @@ Describe "Win11 Creator setup media" {
             }
         }
     }
+
+    Context "Vietnamese language and Telex keyboard" {
+        It "produces zero changes when set to None (Default)" {
+            $contentRoot = Join-Path ([IO.Path]::GetTempPath()) "WinUtilViNone_$([guid]::NewGuid())"
+            try {
+                New-Item -Path $contentRoot -ItemType Directory -Force | Out-Null
+                . $script:isoScriptPath
+                Invoke-WinUtilISOScript -ISOContentsDir $contentRoot `
+                    -AutoUnattendXml (Get-Content -Path $script:autoUnattendPath -Raw) `
+                    -VietnameseOption 'None (Default)' `
+                    -InstallEditionId 'Professional'
+
+                foreach ($scriptName in @('UserOnce.ps1', 'WinUtil-PostInstall.ps1', 'FirstLogon.ps1')) {
+                    $p = Join-Path $contentRoot "sources\`$OEM`$\`$`$\Setup\Scripts\$scriptName"
+                    $text = Get-Content -LiteralPath $p -Raw
+                    $text | Should -Not -Match '042A'
+                    $text | Should -Not -Match 'vi-VN'
+                    $text | Should -Not -Match 'Install-Language'
+                    $tokens = $null; $errs = $null
+                    $null = [System.Management.Automation.Language.Parser]::ParseFile($p, [ref]$tokens, [ref]$errs)
+                    $errs.Count | Should -Be 0
+                }
+            } finally {
+                Remove-Item -LiteralPath $contentRoot -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
+
+        It "configures vi-VN Telex keyboard only without legacy layout or Install-Language" {
+            $contentRoot = Join-Path ([IO.Path]::GetTempPath()) "WinUtilViTelex_$([guid]::NewGuid())"
+            $telexTip = '042A:{C2CB2CF0-AF47-413E-9780-8BC3A3C16068}{5FB02EC5-0A77-4684-B4FA-DEF8A2195628}'
+            $legacyLayout = '042A:0000042A'
+            $numberKeyTip = '042A:{C2CB2CF0-AF47-413E-9780-8BC3A3C16068}{591AE943-56BE-48F6-8966-06B43915CC5A}'
+            try {
+                New-Item -Path $contentRoot -ItemType Directory -Force | Out-Null
+                . $script:isoScriptPath
+                Invoke-WinUtilISOScript -ISOContentsDir $contentRoot `
+                    -AutoUnattendXml (Get-Content -Path $script:autoUnattendPath -Raw) `
+                    -VietnameseOption 'Vietnamese Telex keyboard only' `
+                    -InstallEditionId 'Professional'
+
+                $userOncePath = Join-Path $contentRoot 'sources\$OEM$\$$\Setup\Scripts\UserOnce.ps1'
+                $postInstallPath = Join-Path $contentRoot 'sources\$OEM$\$$\Setup\Scripts\WinUtil-PostInstall.ps1'
+                $firstLogonPath = Join-Path $contentRoot 'sources\$OEM$\$$\Setup\Scripts\FirstLogon.ps1'
+
+                foreach ($p in @($userOncePath, $postInstallPath, $firstLogonPath)) {
+                    $tokens = $null; $errs = $null
+                    $null = [System.Management.Automation.Language.Parser]::ParseFile($p, [ref]$tokens, [ref]$errs)
+                    $errs.Count | Should -Be 0
+                }
+
+                $userOnceText = Get-Content -LiteralPath $userOncePath -Raw
+                $userOnceText | Should -Match ([regex]::Escape($telexTip))
+                $userOnceText | Should -Match ([regex]::Escape($legacyLayout))
+                $userOnceText | Should -Match ([regex]::Escape($numberKeyTip))
+                $userOnceText | Should -Match ([regex]::Escape('Set-WinUserLanguageList -LanguageList $langList -Force'))
+                $userOnceText.IndexOf($telexTip) | Should -BeLessThan ($userOnceText.IndexOf('$completionDir ='))
+
+                $firstLogonText = Get-Content -LiteralPath $firstLogonPath -Raw
+                foreach ($forbidden in @('Install-Language', 'Set-SystemPreferredUILanguage', 'Set-WinUILanguageOverride', 'Set-WinSystemLocale')) {
+                    $userOnceText | Should -Not -Match ([regex]::Escape($forbidden))
+                    $firstLogonText | Should -Not -Match ([regex]::Escape($forbidden))
+                }
+
+                $firstLogonText | Should -Match ([regex]::Escape('Copy-UserInternationalSettingsToSystem -WelcomeScreen $true -NewUser $true'))
+                $firstLogonText | Should -Match ([regex]::Escape('[Vietnamese][TelexOnly]'))
+                $firstLogonText | Should -Match ([regex]::Escape('WinUtil-PostInstall.log'))
+                $firstLogonText.IndexOf('[Vietnamese][TelexOnly]') | Should -BeGreaterThan ($firstLogonText.IndexOf('UserOnce.complete'))
+                $firstLogonText.IndexOf('[Vietnamese][TelexOnly]') | Should -BeLessThan ($firstLogonText.IndexOf('WinUtil final post-install cleanup'))
+                $firstLogonText.IndexOf('WinUtil final post-install cleanup') | Should -BeLessThan ($firstLogonText.IndexOf('Restart-Computer -Force'))
+            } finally {
+                Remove-Item -LiteralPath $contentRoot -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
+
+        It "configures full vi-VN language pack + Telex with offline fallback and preserves cleanup" {
+            $contentRoot = Join-Path ([IO.Path]::GetTempPath()) "WinUtilViFull_$([guid]::NewGuid())"
+            $telexTip = '042A:{C2CB2CF0-AF47-413E-9780-8BC3A3C16068}{5FB02EC5-0A77-4684-B4FA-DEF8A2195628}'
+            $legacyLayout = '042A:0000042A'
+            try {
+                New-Item -Path $contentRoot -ItemType Directory -Force | Out-Null
+                . $script:isoScriptPath
+                Invoke-WinUtilISOScript -ISOContentsDir $contentRoot `
+                    -AutoUnattendXml (Get-Content -Path $script:autoUnattendPath -Raw) `
+                    -VietnameseOption 'Full Vietnamese language pack + Telex' `
+                    -InstallEditionId 'Professional'
+
+                $userOncePath = Join-Path $contentRoot 'sources\$OEM$\$$\Setup\Scripts\UserOnce.ps1'
+                $postInstallPath = Join-Path $contentRoot 'sources\$OEM$\$$\Setup\Scripts\WinUtil-PostInstall.ps1'
+                $firstLogonPath = Join-Path $contentRoot 'sources\$OEM$\$$\Setup\Scripts\FirstLogon.ps1'
+
+                foreach ($p in @($userOncePath, $postInstallPath, $firstLogonPath)) {
+                    $tokens = $null; $errs = $null
+                    $null = [System.Management.Automation.Language.Parser]::ParseFile($p, [ref]$tokens, [ref]$errs)
+                    $errs.Count | Should -Be 0
+                }
+
+                $firstLogonText = Get-Content -LiteralPath $firstLogonPath -Raw
+                $firstLogonText | Should -Match ([regex]::Escape("Install-Language -Language 'vi-VN'"))
+                $firstLogonText | Should -Match ([regex]::Escape("Set-SystemPreferredUILanguage -Language 'vi-VN'"))
+                $firstLogonText | Should -Match ([regex]::Escape("Set-WinUILanguageOverride -Language 'vi-VN'"))
+                $firstLogonText | Should -Match ([regex]::Escape('Copy-UserInternationalSettingsToSystem -WelcomeScreen $true -NewUser $true'))
+                $firstLogonText | Should -Match ([regex]::Escape($telexTip))
+                $firstLogonText | Should -Match ([regex]::Escape($legacyLayout))
+                $firstLogonText | Should -Match ([regex]::Escape('Fallback to Telex-only'))
+                $firstLogonText | Should -Match ([regex]::Escape('WinUtil-PostInstall.log'))
+                $firstLogonText | Should -Not -Match ([regex]::Escape('Set-WinSystemLocale'))
+
+                $waitIdx = $firstLogonText.IndexOf('UserOnce.complete')
+                $installIdx = $firstLogonText.IndexOf("Install-Language -Language 'vi-VN'")
+                $cleanupIdx = $firstLogonText.IndexOf('WinUtil final post-install cleanup')
+                $restartIdx = $firstLogonText.IndexOf('Restart-Computer -Force')
+                $installIdx | Should -BeGreaterThan $waitIdx
+                $cleanupIdx | Should -BeGreaterThan $installIdx
+                $restartIdx | Should -BeGreaterThan $cleanupIdx
+            } finally {
+                Remove-Item -LiteralPath $contentRoot -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
+
+        It "rejects unsupported Vietnamese language/keyboard options" {
+            . $script:isoScriptPath
+            { Resolve-WinUtilISOVietnameseMode -Option 'InvalidOption' } | Should -Throw '*Unsupported Vietnamese*'
+        }
+    }
 }

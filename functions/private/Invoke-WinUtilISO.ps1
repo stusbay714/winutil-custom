@@ -436,6 +436,18 @@ function Invoke-WinUtilISOClearInstallers {
     Write-WinUtilISOLog "Cleared custom installers selection."
 }
 
+function Initialize-WinUtilISOVietnameseOptions {
+    $combo = $sync["WPFWin11ISOVietnameseComboBox"]
+    if (-not $combo) { return }
+
+    $combo.Items.Clear()
+    [void]$combo.Items.Add("None (Default)")
+    [void]$combo.Items.Add("Vietnamese Telex keyboard only")
+    [void]$combo.Items.Add("Full Vietnamese language pack + Telex")
+    $combo.SelectedIndex = 0
+    $sync["Win11ISOVietnameseOption"] = "None (Default)"
+}
+
 function Initialize-WinUtilISOBrowserOptions {
     $combo = $sync["WPFWin11ISOBrowserComboBox"]
     if (-not $combo) { return }
@@ -456,6 +468,13 @@ function Update-WinUtilISOModifySummary {
     } else {
         "None"
     }
+    $vietnameseSelected = if ($sync["WPFWin11ISOVietnameseComboBox"] -and $sync["WPFWin11ISOVietnameseComboBox"].SelectedItem) {
+        [string]$sync["WPFWin11ISOVietnameseComboBox"].SelectedItem
+    } elseif ($sync["Win11ISOVietnameseOption"]) {
+        [string]$sync["Win11ISOVietnameseOption"]
+    } else {
+        "None (Default)"
+    }
 
     if ($sync["WPFWin11ISOSummaryBypassRow"]) {
         $sync["WPFWin11ISOSummaryBypassRow"].Visibility = if ($bypassChecked) { "Visible" } else { "Collapsed" }
@@ -469,6 +488,17 @@ function Update-WinUtilISOModifySummary {
             $sync["WPFWin11ISOSummaryBrowserRow"].Visibility = "Visible"
         } else {
             $sync["WPFWin11ISOSummaryBrowserRow"].Visibility = "Collapsed"
+        }
+    }
+    if ($sync["WPFWin11ISOSummaryVietnameseRow"]) {
+        if ($vietnameseSelected -eq "Vietnamese Telex keyboard only") {
+            $sync["WPFWin11ISOSummaryVietnameseText"].Text = "Adds Vietnamese Telex keyboard (vi-VN) while keeping the base display language"
+            $sync["WPFWin11ISOSummaryVietnameseRow"].Visibility = "Visible"
+        } elseif ($vietnameseSelected -eq "Full Vietnamese language pack + Telex") {
+            $sync["WPFWin11ISOSummaryVietnameseText"].Text = "Installs full Vietnamese language pack (vi-VN) + Telex keyboard (falls back to Telex if offline)"
+            $sync["WPFWin11ISOSummaryVietnameseRow"].Visibility = "Visible"
+        } else {
+            $sync["WPFWin11ISOSummaryVietnameseRow"].Visibility = "Collapsed"
         }
     }
     if ($sync["WPFWin11ISOSummaryInstallersRow"]) {
@@ -579,6 +609,13 @@ function Invoke-WinUtilISOModify {
     } else {
         "None"
     }
+    $vietnameseOption = if ($sync["WPFWin11ISOVietnameseComboBox"] -and $sync["WPFWin11ISOVietnameseComboBox"].SelectedItem) {
+        [string]$sync["WPFWin11ISOVietnameseComboBox"].SelectedItem
+    } elseif ($sync["Win11ISOVietnameseOption"]) {
+        [string]$sync["Win11ISOVietnameseOption"]
+    } else {
+        "None (Default)"
+    }
     $injectDrivers  = $sync["WPFWin11ISOInjectDrivers"].IsChecked -eq $true
     $customInstallers = @(
         @($sync["Win11ISOCustomInstallers"]) |
@@ -614,9 +651,10 @@ function Invoke-WinUtilISOModify {
         BypassHardware      = $bypassHardware
         RemoveEdge          = $removeEdge
         ReplacementBrowser  = $replacementBrowser
+        VietnameseOption    = $vietnameseOption
         CustomInstallers    = $customInstallers
     } -ScriptBlock {
-        param($isoPath, $DriveLetter, $WimPath, $workDir, $SelectedWimIndex, $SelectedEditionName, $AutounattendContent, $InjectDrivers, $BypassHardware, $RemoveEdge, $ReplacementBrowser, $CustomInstallers)
+        param($isoPath, $DriveLetter, $WimPath, $workDir, $SelectedWimIndex, $SelectedEditionName, $AutounattendContent, $InjectDrivers, $BypassHardware, $RemoveEdge, $ReplacementBrowser, $VietnameseOption, $CustomInstallers)
 
         Invoke-WPFUIThread -ScriptBlock {
             $sync["WPFWin11ISOModifyButton"].IsEnabled = $false
@@ -628,7 +666,7 @@ function Invoke-WinUtilISOModify {
         $fastOverlay = -not $InjectDrivers
         try {
             Write-WinUtilISOLog "Selected edition: $SelectedEditionName (Index $SelectedWimIndex)"
-            Write-WinUtilISOLog "Options: Drivers=$InjectDrivers, BypassHardware=$BypassHardware, RemoveEdge=$RemoveEdge, Browser=$ReplacementBrowser, CustomInstallers=$(@($CustomInstallers).Count), FastOverlay=$fastOverlay"
+            Write-WinUtilISOLog "Options: Drivers=$InjectDrivers, BypassHardware=$BypassHardware, RemoveEdge=$RemoveEdge, Browser=$ReplacementBrowser, Vietnamese=$VietnameseOption, CustomInstallers=$(@($CustomInstallers).Count), FastOverlay=$fastOverlay"
             Write-WinUtilISOLog "Creating working directory: $workDir"
 
             $sourceImageFileName = Split-Path $WimPath -Leaf
@@ -669,6 +707,7 @@ function Invoke-WinUtilISOModify {
                     -BypassHardwareRequirements $BypassHardware `
                     -RemoveEdge $RemoveEdge `
                     -ReplacementBrowser $ReplacementBrowser `
+                    -VietnameseOption $VietnameseOption `
                     -CustomInstallers $CustomInstallers `
                     -InstallImagePath $WimPath `
                     -InstallImageIndex $SelectedWimIndex `
@@ -687,6 +726,7 @@ function Invoke-WinUtilISOModify {
                     BypassHardware       = [bool]$BypassHardware
                     RemoveEdge           = [bool]$RemoveEdge
                     ReplacementBrowser   = $ReplacementBrowser
+                    VietnameseOption     = $VietnameseOption
                     CustomInstallerCount = @($CustomInstallers).Count
                     CustomInstallerBytes = $customInstallerBytes
                     InjectDrivers        = $false
@@ -729,6 +769,7 @@ function Invoke-WinUtilISOModify {
                     -BypassHardwareRequirements $BypassHardware `
                     -RemoveEdge $RemoveEdge `
                     -ReplacementBrowser $ReplacementBrowser `
+                    -VietnameseOption $VietnameseOption `
                     -CustomInstallers $CustomInstallers `
                     -InstallImagePath $localWim `
                     -InstallImageIndex $SelectedWimIndex `
@@ -758,6 +799,7 @@ function Invoke-WinUtilISOModify {
                     BypassHardware       = [bool]$BypassHardware
                     RemoveEdge           = [bool]$RemoveEdge
                     ReplacementBrowser   = $ReplacementBrowser
+                    VietnameseOption     = $VietnameseOption
                     CustomInstallerCount = @($CustomInstallers).Count
                     CustomInstallerBytes = $customInstallerBytes
                     InjectDrivers        = [bool]$InjectDrivers
@@ -972,6 +1014,7 @@ function Invoke-WinUtilISOCleanAndReset {
             $sync["Win11ISOImageInfo"]       = $null
             $sync["Win11ISOUSBDisks"]        = $null
             $sync["Win11ISOCustomInstallers"] = @()
+            $sync["Win11ISOVietnameseOption"] = "None (Default)"
 
             Invoke-WPFUIThread -ScriptBlock {
                 $sync["WPFWin11ISOPath"].Text                    = "No ISO selected..."
@@ -983,6 +1026,7 @@ function Invoke-WinUtilISOCleanAndReset {
                 if ($sync["WPFWin11ISOBypassHardware"]) { $sync["WPFWin11ISOBypassHardware"].IsChecked = $false }
                 if ($sync["WPFWin11ISORemoveEdge"]) { $sync["WPFWin11ISORemoveEdge"].IsChecked = $false }
                 if ($sync["WPFWin11ISOBrowserComboBox"] -and $sync["WPFWin11ISOBrowserComboBox"].Items.Count -gt 0) { $sync["WPFWin11ISOBrowserComboBox"].SelectedIndex = 0 }
+                if ($sync["WPFWin11ISOVietnameseComboBox"] -and $sync["WPFWin11ISOVietnameseComboBox"].Items.Count -gt 0) { $sync["WPFWin11ISOVietnameseComboBox"].SelectedIndex = 0 }
                 Update-WinUtilISOCustomInstallersSummary
                 Update-WinUtilISOModifySummary
                 $sync["WPFWin11ISOStatusLog"].Text               = "Ready. Please select a Windows 11 ISO to begin."

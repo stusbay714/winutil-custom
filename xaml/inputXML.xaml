@@ -2220,6 +2220,17 @@
                                                        Text="Warning: Removing Microsoft Edge with no replacement browser selected will leave Windows without a preinstalled web browser."/>
                                             <TextBlock Style="{StaticResource Win11StepLabel}"
                                                        Margin="0,12,0,4"
+                                                       Text="Vietnamese language &amp; keyboard:"/>
+                                            <ComboBox Name="WPFWin11ISOVietnameseComboBox"
+                                                      AutomationProperties.Name="Vietnamese language and keyboard"
+                                                      FontSize="{DynamicResource FontSize}"
+                                                      Foreground="{DynamicResource MainForegroundColor}"
+                                                      Background="{DynamicResource MainBackgroundColor}"
+                                                      HorizontalAlignment="Stretch"
+                                                      Height="34"
+                                                      Margin="0,0,0,4"/>
+                                            <TextBlock Style="{StaticResource Win11StepLabel}"
+                                                       Margin="0,12,0,4"
                                                        Text="Bundle custom installers (.exe / .msi) (optional):"/>
                                             <Grid Margin="0,0,0,4">
                                                 <Grid.ColumnDefinitions>
@@ -2279,6 +2290,11 @@
                                             <StackPanel Name="WPFWin11ISOSummaryBrowserRow" Style="{StaticResource Win11SummaryRow}" Visibility="Collapsed">
                                                 <TextBlock Text="&#xE774;" Style="{StaticResource Win11SummaryIcon}"/>
                                                 <TextBlock Name="WPFWin11ISOSummaryBrowserText" Style="{StaticResource Win11StepBody}" Margin="0"
+                                                           Text=""/>
+                                            </StackPanel>
+                                            <StackPanel Name="WPFWin11ISOSummaryVietnameseRow" Style="{StaticResource Win11SummaryRow}" Visibility="Collapsed">
+                                                <TextBlock Text="&#xE775;" Style="{StaticResource Win11SummaryIcon}"/>
+                                                <TextBlock Name="WPFWin11ISOSummaryVietnameseText" Style="{StaticResource Win11StepBody}" Margin="0"
                                                            Text=""/>
                                             </StackPanel>
                                             <StackPanel Name="WPFWin11ISOSummaryInstallersRow" Style="{StaticResource Win11SummaryRow}" Visibility="Collapsed">

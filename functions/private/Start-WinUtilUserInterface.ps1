@@ -547,7 +547,9 @@ Version  : <a href="https://github.com/ChrisTitusTech/winutil/releases/tag/$($sy
     })
 
     $sync["Win11ISOCustomInstallers"] = @()
+    $sync["Win11ISOVietnameseOption"] = "None (Default)"
     Initialize-WinUtilISOBrowserOptions
+    Initialize-WinUtilISOVietnameseOptions
     Update-WinUtilISOCustomInstallersSummary
     Update-WinUtilISOModifySummary
 
@@ -571,6 +573,14 @@ Version  : <a href="https://github.com/ChrisTitusTech/winutil/releases/tag/$($sy
         Update-WinUtilISOModifySummary
     })
     $sync["WPFWin11ISOBrowserComboBox"].Add_SelectionChanged({
+        Update-WinUtilISOModifySummary
+    })
+    $sync["WPFWin11ISOVietnameseComboBox"].Add_SelectionChanged({
+        if ($sync["WPFWin11ISOVietnameseComboBox"].SelectedItem) {
+            $sync["Win11ISOVietnameseOption"] = [string]$sync["WPFWin11ISOVietnameseComboBox"].SelectedItem
+        } else {
+            $sync["Win11ISOVietnameseOption"] = "None (Default)"
+        }
         Update-WinUtilISOModifySummary
     })
 

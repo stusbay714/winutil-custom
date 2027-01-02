@@ -379,6 +379,24 @@ function Save-WinUtilISOBrowserInstaller {
     }
 }
 
+function Resolve-WinUtilISOTaskbarAlignmentValue {
+    <#
+    .SYNOPSIS
+        Maps the Taskbar alignment selector value to the TaskbarAl registry DWORD (0 = Left, 1 = Center).
+    #>
+    param (
+        [string]$Alignment = "Left (WinUtil Default)"
+    )
+
+    switch ($Alignment) {
+        { [string]::IsNullOrWhiteSpace($_) -or $_ -in @("Left", "0", "Left (WinUtil Default)") } { return 0 }
+        { $_ -in @("Center", "1", "Center (Windows 11 Default)") } { return 1 }
+        default {
+            throw "Unsupported taskbar alignment option: '$Alignment'."
+        }
+    }
+}
+
 function Resolve-WinUtilISOVietnameseMode {
     <#
     .SYNOPSIS
@@ -492,6 +510,7 @@ function Invoke-WinUtilISOScript {
         [bool]$RemoveEdge = $false,
         [string]$ReplacementBrowser = "None",
         [string]$VietnameseOption = "None (Default)",
+        [string]$TaskbarAlignment = "Left (WinUtil Default)",
         [AllowEmptyCollection()][string[]]$CustomInstallers = @(),
         [string]$InstallEditionId = "",
         [string]$InstallImagePath = "",
@@ -961,6 +980,7 @@ Retail
             [bool]$RemoveEdge = $false,
             [pscustomobject]$BrowserInfo = $null,
             [string]$VietnameseOption = "None (Default)",
+            [string]$TaskbarAlignment = "Left (WinUtil Default)",
             [scriptblock]$Logger
         )
 
@@ -1439,6 +1459,7 @@ $appxList
     Set-WinUtilRegistryValue 'HKLM\SOFTWARE\Policies\Microsoft\Windows\Explorer' 'DisableSearchBoxSuggestions' 'REG_DWORD' '1'
     Set-WinUtilRegistryValue 'HKLM\SOFTWARE\Policies\Microsoft\Teams' 'DisableInstallation' 'REG_DWORD' '1'
     Set-WinUtilRegistryValue 'HKLM\SOFTWARE\Policies\Microsoft\Windows\Windows Mail' 'PreventRun' 'REG_DWORD' '1'
+    Set-WinUtilRegistryValue 'HKLM\SOFTWARE\Policies\Microsoft\Windows\OneDrive' 'DisableFileSyncNGSC' 'REG_DWORD' '1'
     Set-WinUtilRegistryValue 'HKLM\SOFTWARE\Policies\Microsoft\Windows\CloudContent' 'DisableWindowsConsumerFeatures' 'REG_DWORD' '1'
     Set-WinUtilRegistryValue 'HKLM\SOFTWARE\Policies\Microsoft\Windows\CloudContent' 'DisableConsumerAccountStateContent' 'REG_DWORD' '1'
     Set-WinUtilRegistryValue 'HKLM\SOFTWARE\Policies\Microsoft\Windows\CloudContent' 'DisableCloudOptimizedContent' 'REG_DWORD' '1'
@@ -1675,6 +1696,20 @@ try {
 } catch {}
 '@
 
+        $taskbarAlValue = Resolve-WinUtilISOTaskbarAlignmentValue -Alignment $TaskbarAlignment
+        $defaultUserFile = $xmlDoc.SelectSingleNode('//sg:File[@path="C:\Windows\Setup\Scripts\DefaultUser.ps1"]', $nsMgr)
+        if ($defaultUserFile) {
+            $defaultUserBody = $defaultUserFile.InnerText
+            $taskbarMatch = [regex]::Match($defaultUserBody, '(?i)(/v\s+TaskbarAl\s+/t\s+REG_DWORD\s+/d\s+)(\d+)')
+            if ($taskbarMatch.Success) {
+                $valGroup = $taskbarMatch.Groups[2]
+                $defaultUserBody = $defaultUserBody.Substring(0, $valGroup.Index) + [string]$taskbarAlValue + $defaultUserBody.Substring($valGroup.Index + $valGroup.Length)
+                $defaultUserFile.InnerText = $defaultUserBody
+            }
+        }
+        $taskbarLabel = if ($taskbarAlValue -eq 1) { 'Center' } else { 'Left' }
+        $null = & $Logger "Taskbar alignment set to $taskbarLabel (TaskbarAl=$taskbarAlValue)."
+
         $vietnameseMode = Resolve-WinUtilISOVietnameseMode -Option $VietnameseOption
         if ($vietnameseMode -eq 'TelexOnly') {
             $userOnceFile = $xmlDoc.SelectSingleNode('//sg:File[@path="C:\Windows\Setup\Scripts\UserOnce.ps1"]', $nsMgr)
@@ -1853,6 +1888,11 @@ try {
         }
 
         $firstLogonBody = "& 'C:\Windows\Setup\Scripts\WinUtil-PostInstall.ps1';`r`n`r`n$($firstLogonFile.InnerText.Trim())"
+        $oneDrivePolicyMatch = [regex]::Match($firstLogonBody, '(?i)(/v\s+DisableFileSyncNGSC\s+/t\s+REG_DWORD\s+/d\s+)(0)')
+        if ($oneDrivePolicyMatch.Success) {
+            $odValGroup = $oneDrivePolicyMatch.Groups[2]
+            $firstLogonBody = $firstLogonBody.Substring(0, $odValGroup.Index) + '1' + $firstLogonBody.Substring($odValGroup.Index + $odValGroup.Length)
+        }
         $restartMatch = [regex]::Match($firstLogonBody, '(?m)^(\s*Restart-Computer\s+-Force;\s*)$')
         if ($restartMatch.Success) {
             $firstLogonBody = $firstLogonBody.Substring(0, $restartMatch.Index) + $firstLogonInsertBlock + "`r`n" + $firstLogonBody.Substring($restartMatch.Index)
@@ -1942,6 +1982,7 @@ try {
         -RemoveEdge $RemoveEdge `
         -BrowserInfo $browserInfo `
         -VietnameseOption $VietnameseOption `
+        -TaskbarAlignment $TaskbarAlignment `
         -Logger $Log
     $unattendPath = Join-Path $ISOContentsDir "autounattend.xml"
     [System.IO.File]::WriteAllText($unattendPath, $preparedAutoUnattendXml, [System.Text.UTF8Encoding]::new($false))

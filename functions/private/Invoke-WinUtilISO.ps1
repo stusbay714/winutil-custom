@@ -436,6 +436,17 @@ function Invoke-WinUtilISOClearInstallers {
     Write-WinUtilISOLog "Cleared custom installers selection."
 }
 
+function Initialize-WinUtilISOTaskbarAlignmentOptions {
+    $combo = $sync["WPFWin11ISOTaskbarAlignmentComboBox"]
+    if (-not $combo) { return }
+
+    $combo.Items.Clear()
+    [void]$combo.Items.Add("Left (WinUtil Default)")
+    [void]$combo.Items.Add("Center (Windows 11 Default)")
+    $combo.SelectedIndex = 0
+    $sync["Win11ISOTaskbarAlignment"] = "Left (WinUtil Default)"
+}
+
 function Initialize-WinUtilISOVietnameseOptions {
     $combo = $sync["WPFWin11ISOVietnameseComboBox"]
     if (-not $combo) { return }
@@ -475,6 +486,13 @@ function Update-WinUtilISOModifySummary {
     } else {
         "None (Default)"
     }
+    $taskbarSelected = if ($sync["WPFWin11ISOTaskbarAlignmentComboBox"] -and $sync["WPFWin11ISOTaskbarAlignmentComboBox"].SelectedItem) {
+        [string]$sync["WPFWin11ISOTaskbarAlignmentComboBox"].SelectedItem
+    } elseif ($sync["Win11ISOTaskbarAlignment"]) {
+        [string]$sync["Win11ISOTaskbarAlignment"]
+    } else {
+        "Left (WinUtil Default)"
+    }
 
     if ($sync["WPFWin11ISOSummaryBypassRow"]) {
         $sync["WPFWin11ISOSummaryBypassRow"].Visibility = if ($bypassChecked) { "Visible" } else { "Collapsed" }
@@ -499,6 +517,13 @@ function Update-WinUtilISOModifySummary {
             $sync["WPFWin11ISOSummaryVietnameseRow"].Visibility = "Visible"
         } else {
             $sync["WPFWin11ISOSummaryVietnameseRow"].Visibility = "Collapsed"
+        }
+    }
+    if ($sync["WPFWin11ISOSummaryTaskbarText"]) {
+        if ($taskbarSelected -eq "Center (Windows 11 Default)") {
+            $sync["WPFWin11ISOSummaryTaskbarText"].Text = "Keeps taskbar icons centered (Windows 11 default)"
+        } else {
+            $sync["WPFWin11ISOSummaryTaskbarText"].Text = "Aligns taskbar icons to the left (WinUtil default)"
         }
     }
     if ($sync["WPFWin11ISOSummaryInstallersRow"]) {
@@ -616,6 +641,13 @@ function Invoke-WinUtilISOModify {
     } else {
         "None (Default)"
     }
+    $taskbarAlignment = if ($sync["WPFWin11ISOTaskbarAlignmentComboBox"] -and $sync["WPFWin11ISOTaskbarAlignmentComboBox"].SelectedItem) {
+        [string]$sync["WPFWin11ISOTaskbarAlignmentComboBox"].SelectedItem
+    } elseif ($sync["Win11ISOTaskbarAlignment"]) {
+        [string]$sync["Win11ISOTaskbarAlignment"]
+    } else {
+        "Left (WinUtil Default)"
+    }
     $injectDrivers  = $sync["WPFWin11ISOInjectDrivers"].IsChecked -eq $true
     $customInstallers = @(
         @($sync["Win11ISOCustomInstallers"]) |
@@ -652,9 +684,10 @@ function Invoke-WinUtilISOModify {
         RemoveEdge          = $removeEdge
         ReplacementBrowser  = $replacementBrowser
         VietnameseOption    = $vietnameseOption
+        TaskbarAlignment    = $taskbarAlignment
         CustomInstallers    = $customInstallers
     } -ScriptBlock {
-        param($isoPath, $DriveLetter, $WimPath, $workDir, $SelectedWimIndex, $SelectedEditionName, $AutounattendContent, $InjectDrivers, $BypassHardware, $RemoveEdge, $ReplacementBrowser, $VietnameseOption, $CustomInstallers)
+        param($isoPath, $DriveLetter, $WimPath, $workDir, $SelectedWimIndex, $SelectedEditionName, $AutounattendContent, $InjectDrivers, $BypassHardware, $RemoveEdge, $ReplacementBrowser, $VietnameseOption, $TaskbarAlignment, $CustomInstallers)
 
         Invoke-WPFUIThread -ScriptBlock {
             $sync["WPFWin11ISOModifyButton"].IsEnabled = $false
@@ -666,7 +699,7 @@ function Invoke-WinUtilISOModify {
         $fastOverlay = -not $InjectDrivers
         try {
             Write-WinUtilISOLog "Selected edition: $SelectedEditionName (Index $SelectedWimIndex)"
-            Write-WinUtilISOLog "Options: Drivers=$InjectDrivers, BypassHardware=$BypassHardware, RemoveEdge=$RemoveEdge, Browser=$ReplacementBrowser, Vietnamese=$VietnameseOption, CustomInstallers=$(@($CustomInstallers).Count), FastOverlay=$fastOverlay"
+            Write-WinUtilISOLog "Options: Drivers=$InjectDrivers, BypassHardware=$BypassHardware, RemoveEdge=$RemoveEdge, Browser=$ReplacementBrowser, Vietnamese=$VietnameseOption, Taskbar=$TaskbarAlignment, CustomInstallers=$(@($CustomInstallers).Count), FastOverlay=$fastOverlay"
             Write-WinUtilISOLog "Creating working directory: $workDir"
 
             $sourceImageFileName = Split-Path $WimPath -Leaf
@@ -708,6 +741,7 @@ function Invoke-WinUtilISOModify {
                     -RemoveEdge $RemoveEdge `
                     -ReplacementBrowser $ReplacementBrowser `
                     -VietnameseOption $VietnameseOption `
+                    -TaskbarAlignment $TaskbarAlignment `
                     -CustomInstallers $CustomInstallers `
                     -InstallImagePath $WimPath `
                     -InstallImageIndex $SelectedWimIndex `
@@ -727,6 +761,7 @@ function Invoke-WinUtilISOModify {
                     RemoveEdge           = [bool]$RemoveEdge
                     ReplacementBrowser   = $ReplacementBrowser
                     VietnameseOption     = $VietnameseOption
+                    TaskbarAlignment     = $TaskbarAlignment
                     CustomInstallerCount = @($CustomInstallers).Count
                     CustomInstallerBytes = $customInstallerBytes
                     InjectDrivers        = $false
@@ -770,6 +805,7 @@ function Invoke-WinUtilISOModify {
                     -RemoveEdge $RemoveEdge `
                     -ReplacementBrowser $ReplacementBrowser `
                     -VietnameseOption $VietnameseOption `
+                    -TaskbarAlignment $TaskbarAlignment `
                     -CustomInstallers $CustomInstallers `
                     -InstallImagePath $localWim `
                     -InstallImageIndex $SelectedWimIndex `
@@ -800,6 +836,7 @@ function Invoke-WinUtilISOModify {
                     RemoveEdge           = [bool]$RemoveEdge
                     ReplacementBrowser   = $ReplacementBrowser
                     VietnameseOption     = $VietnameseOption
+                    TaskbarAlignment     = $TaskbarAlignment
                     CustomInstallerCount = @($CustomInstallers).Count
                     CustomInstallerBytes = $customInstallerBytes
                     InjectDrivers        = [bool]$InjectDrivers
@@ -1015,6 +1052,7 @@ function Invoke-WinUtilISOCleanAndReset {
             $sync["Win11ISOUSBDisks"]        = $null
             $sync["Win11ISOCustomInstallers"] = @()
             $sync["Win11ISOVietnameseOption"] = "None (Default)"
+            $sync["Win11ISOTaskbarAlignment"] = "Left (WinUtil Default)"
 
             Invoke-WPFUIThread -ScriptBlock {
                 $sync["WPFWin11ISOPath"].Text                    = "No ISO selected..."
@@ -1027,6 +1065,7 @@ function Invoke-WinUtilISOCleanAndReset {
                 if ($sync["WPFWin11ISORemoveEdge"]) { $sync["WPFWin11ISORemoveEdge"].IsChecked = $false }
                 if ($sync["WPFWin11ISOBrowserComboBox"] -and $sync["WPFWin11ISOBrowserComboBox"].Items.Count -gt 0) { $sync["WPFWin11ISOBrowserComboBox"].SelectedIndex = 0 }
                 if ($sync["WPFWin11ISOVietnameseComboBox"] -and $sync["WPFWin11ISOVietnameseComboBox"].Items.Count -gt 0) { $sync["WPFWin11ISOVietnameseComboBox"].SelectedIndex = 0 }
+                if ($sync["WPFWin11ISOTaskbarAlignmentComboBox"] -and $sync["WPFWin11ISOTaskbarAlignmentComboBox"].Items.Count -gt 0) { $sync["WPFWin11ISOTaskbarAlignmentComboBox"].SelectedIndex = 0 }
                 Update-WinUtilISOCustomInstallersSummary
                 Update-WinUtilISOModifySummary
                 $sync["WPFWin11ISOStatusLog"].Text               = "Ready. Please select a Windows 11 ISO to begin."

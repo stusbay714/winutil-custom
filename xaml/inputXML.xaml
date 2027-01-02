@@ -2231,6 +2231,17 @@
                                                       Margin="0,0,0,4"/>
                                             <TextBlock Style="{StaticResource Win11StepLabel}"
                                                        Margin="0,12,0,4"
+                                                       Text="Taskbar alignment:"/>
+                                            <ComboBox Name="WPFWin11ISOTaskbarAlignmentComboBox"
+                                                      AutomationProperties.Name="Taskbar alignment"
+                                                      FontSize="{DynamicResource FontSize}"
+                                                      Foreground="{DynamicResource MainForegroundColor}"
+                                                      Background="{DynamicResource MainBackgroundColor}"
+                                                      HorizontalAlignment="Stretch"
+                                                      Height="34"
+                                                      Margin="0,0,0,4"/>
+                                            <TextBlock Style="{StaticResource Win11StepLabel}"
+                                                       Margin="0,12,0,4"
                                                        Text="Bundle custom installers (.exe / .msi) (optional):"/>
                                             <Grid Margin="0,0,0,4">
                                                 <Grid.ColumnDefinitions>
@@ -2296,6 +2307,11 @@
                                                 <TextBlock Text="&#xE775;" Style="{StaticResource Win11SummaryIcon}"/>
                                                 <TextBlock Name="WPFWin11ISOSummaryVietnameseText" Style="{StaticResource Win11StepBody}" Margin="0"
                                                            Text=""/>
+                                            </StackPanel>
+                                            <StackPanel Name="WPFWin11ISOSummaryTaskbarRow" Style="{StaticResource Win11SummaryRow}">
+                                                <TextBlock Text="&#xE75C;" Style="{StaticResource Win11SummaryIcon}"/>
+                                                <TextBlock Name="WPFWin11ISOSummaryTaskbarText" Style="{StaticResource Win11StepBody}" Margin="0"
+                                                           Text="Aligns taskbar icons to the left (WinUtil default)"/>
                                             </StackPanel>
                                             <StackPanel Name="WPFWin11ISOSummaryInstallersRow" Style="{StaticResource Win11SummaryRow}" Visibility="Collapsed">
                                                 <TextBlock Text="&#xE7B8;" Style="{StaticResource Win11SummaryIcon}"/>

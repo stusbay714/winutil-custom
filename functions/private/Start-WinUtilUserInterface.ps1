@@ -548,8 +548,10 @@ Version  : <a href="https://github.com/ChrisTitusTech/winutil/releases/tag/$($sy
 
     $sync["Win11ISOCustomInstallers"] = @()
     $sync["Win11ISOVietnameseOption"] = "None (Default)"
+    $sync["Win11ISOTaskbarAlignment"] = "Left (WinUtil Default)"
     Initialize-WinUtilISOBrowserOptions
     Initialize-WinUtilISOVietnameseOptions
+    Initialize-WinUtilISOTaskbarAlignmentOptions
     Update-WinUtilISOCustomInstallersSummary
     Update-WinUtilISOModifySummary
 
@@ -580,6 +582,14 @@ Version  : <a href="https://github.com/ChrisTitusTech/winutil/releases/tag/$($sy
             $sync["Win11ISOVietnameseOption"] = [string]$sync["WPFWin11ISOVietnameseComboBox"].SelectedItem
         } else {
             $sync["Win11ISOVietnameseOption"] = "None (Default)"
+        }
+        Update-WinUtilISOModifySummary
+    })
+    $sync["WPFWin11ISOTaskbarAlignmentComboBox"].Add_SelectionChanged({
+        if ($sync["WPFWin11ISOTaskbarAlignmentComboBox"].SelectedItem) {
+            $sync["Win11ISOTaskbarAlignment"] = [string]$sync["WPFWin11ISOTaskbarAlignmentComboBox"].SelectedItem
+        } else {
+            $sync["Win11ISOTaskbarAlignment"] = "Left (WinUtil Default)"
         }
         Update-WinUtilISOModifySummary
     })

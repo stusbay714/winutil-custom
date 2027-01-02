@@ -2083,4 +2083,71 @@ Describe "Win11 Creator setup media" {
             { Resolve-WinUtilISOVietnameseMode -Option 'InvalidOption' } | Should -Throw '*Unsupported Vietnamese*'
         }
     }
+
+    Context "Taskbar alignment and OneDrive/CloudContent hardening" {
+        It "defaults TaskbarAl to 0 for Left (WinUtil Default) and hardens OneDrive and CloudContent policies" {
+            $contentRoot = Join-Path ([IO.Path]::GetTempPath()) "WinUtilTaskbarLeft_$([guid]::NewGuid())"
+            try {
+                New-Item -Path $contentRoot -ItemType Directory -Force | Out-Null
+                . $script:isoScriptPath
+                Invoke-WinUtilISOScript -ISOContentsDir $contentRoot `
+                    -AutoUnattendXml (Get-Content -Path $script:autoUnattendPath -Raw) `
+                    -TaskbarAlignment 'Left (WinUtil Default)' `
+                    -InstallEditionId 'Professional'
+
+                $defaultUserPath = Join-Path $contentRoot 'sources\$OEM$\$$\Setup\Scripts\DefaultUser.ps1'
+                $postInstallPath = Join-Path $contentRoot 'sources\$OEM$\$$\Setup\Scripts\WinUtil-PostInstall.ps1'
+                $firstLogonPath = Join-Path $contentRoot 'sources\$OEM$\$$\Setup\Scripts\FirstLogon.ps1'
+
+                foreach ($p in @($defaultUserPath, $postInstallPath, $firstLogonPath)) {
+                    $tokens = $null; $errs = $null
+                    $null = [System.Management.Automation.Language.Parser]::ParseFile($p, [ref]$tokens, [ref]$errs)
+                    $errs.Count | Should -Be 0
+                }
+
+                $defaultUserText = Get-Content -LiteralPath $defaultUserPath -Raw
+                $defaultUserText | Should -Match '/v\s+TaskbarAl\s+/t\s+REG_DWORD\s+/d\s+0\b'
+                $defaultUserText | Should -Not -Match '/v\s+TaskbarAl\s+/t\s+REG_DWORD\s+/d\s+1\b'
+
+                $postInstallText = Get-Content -LiteralPath $postInstallPath -Raw
+                $postInstallText | Should -Match ([regex]::Escape("Set-WinUtilRegistryValue 'HKLM\SOFTWARE\Policies\Microsoft\Windows\OneDrive' 'DisableFileSyncNGSC' 'REG_DWORD' '1'"))
+                ([regex]::Matches($postInstallText, 'DisableWindowsConsumerFeatures')).Count | Should -Be 1
+
+                $firstLogonText = Get-Content -LiteralPath $firstLogonPath -Raw
+                $firstLogonText | Should -Match '/v\s+DisableFileSyncNGSC\s+/t\s+REG_DWORD\s+/d\s+1\b'
+                $firstLogonText | Should -Not -Match '/v\s+DisableFileSyncNGSC\s+/t\s+REG_DWORD\s+/d\s+0\b'
+                $firstLogonText | Should -Match ([regex]::Escape('WinUtil final post-install cleanup'))
+            } finally {
+                Remove-Item -LiteralPath $contentRoot -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
+
+        It "sets TaskbarAl to 1 for Center (Windows 11 Default)" {
+            $contentRoot = Join-Path ([IO.Path]::GetTempPath()) "WinUtilTaskbarCenter_$([guid]::NewGuid())"
+            try {
+                New-Item -Path $contentRoot -ItemType Directory -Force | Out-Null
+                . $script:isoScriptPath
+                Invoke-WinUtilISOScript -ISOContentsDir $contentRoot `
+                    -AutoUnattendXml (Get-Content -Path $script:autoUnattendPath -Raw) `
+                    -TaskbarAlignment 'Center (Windows 11 Default)' `
+                    -InstallEditionId 'Professional'
+
+                $defaultUserPath = Join-Path $contentRoot 'sources\$OEM$\$$\Setup\Scripts\DefaultUser.ps1'
+                $tokens = $null; $errs = $null
+                $null = [System.Management.Automation.Language.Parser]::ParseFile($defaultUserPath, [ref]$tokens, [ref]$errs)
+                $errs.Count | Should -Be 0
+
+                $defaultUserText = Get-Content -LiteralPath $defaultUserPath -Raw
+                $defaultUserText | Should -Match '/v\s+TaskbarAl\s+/t\s+REG_DWORD\s+/d\s+1\b'
+                $defaultUserText | Should -Not -Match '/v\s+TaskbarAl\s+/t\s+REG_DWORD\s+/d\s+0\b'
+            } finally {
+                Remove-Item -LiteralPath $contentRoot -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
+
+        It "rejects unsupported taskbar alignment options" {
+            . $script:isoScriptPath
+            { Resolve-WinUtilISOTaskbarAlignmentValue -Alignment 'Top' } | Should -Throw '*Unsupported taskbar alignment*'
+        }
+    }
 }

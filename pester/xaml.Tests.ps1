@@ -278,6 +278,7 @@ Describe "XAML document" {
             "WPFWin11ISOClearInstallersButton",
             "WPFWin11ISOInstallersSummary",
             "WPFWin11ISOVietnameseComboBox",
+            "WPFWin11ISOTaskbarAlignmentComboBox",
             "WPFWin11ISOStatusLog"
         )
 
@@ -294,6 +295,7 @@ Describe "XAML document" {
             WPFWin11ISOPath = "ISO file"
             WPFWin11ISOEditionComboBox = "Windows edition"
             WPFWin11ISOVietnameseComboBox = "Vietnamese language and keyboard"
+            WPFWin11ISOTaskbarAlignmentComboBox = "Taskbar alignment"
             WPFWin11ISOUSBDriveComboBox = "USB drive"
             WPFWin11ISOStatusLog = "Status Log"
         }
@@ -552,7 +554,8 @@ Describe "XAML and sync wiring" {
             "Win11ISOExistingWorkRetryPending",
             "Win11ISOUSBDisks",
             "Win11ISOCustomInstallers",
-            "Win11ISOVietnameseOption"
+            "Win11ISOVietnameseOption",
+            "Win11ISOTaskbarAlignment"
         )
         $allowedNames = @($xamlNames + $generatedNames + $dynamicStateNames) | Sort-Object -Unique
         $bracketReferences = @(

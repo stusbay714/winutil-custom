@@ -199,6 +199,9 @@ namespace WinUtil
         private const uint FILE_FLAG_NO_BUFFERING = 0x20000000;
         private const uint FILE_FLAG_WRITE_THROUGH = 0x80000000;
         private const int FILE_BEGIN = 0;
+        private const uint FSCTL_LOCK_VOLUME = 0x00090018;
+        private const uint FSCTL_UNLOCK_VOLUME = 0x0009001C;
+        private const uint FSCTL_DISMOUNT_VOLUME = 0x00090020;
 
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern SafeFileHandle CreateFileW(
@@ -235,6 +238,49 @@ namespace WinUtil
 
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool FlushFileBuffers(SafeFileHandle hFile);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool DeviceIoControl(
+            SafeFileHandle hDevice,
+            uint dwIoControlCode,
+            IntPtr lpInBuffer,
+            uint nInBufferSize,
+            IntPtr lpOutBuffer,
+            uint nOutBufferSize,
+            out uint lpBytesReturned,
+            IntPtr lpOverlapped);
+
+        public static bool TryDismountVolume(string volumePath)
+        {
+            if (string.IsNullOrWhiteSpace(volumePath))
+                return false;
+
+            string normalized = volumePath.TrimEnd('\\');
+            if (string.IsNullOrEmpty(normalized))
+                return false;
+
+            using (SafeFileHandle handle = CreateFileW(
+                normalized,
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                IntPtr.Zero,
+                OPEN_EXISTING,
+                0,
+                IntPtr.Zero))
+            {
+                if (handle.IsInvalid)
+                    return false;
+
+                uint bytesReturned;
+                bool locked = DeviceIoControl(handle, FSCTL_LOCK_VOLUME, IntPtr.Zero, 0, IntPtr.Zero, 0, out bytesReturned, IntPtr.Zero);
+                bool dismounted = DeviceIoControl(handle, FSCTL_DISMOUNT_VOLUME, IntPtr.Zero, 0, IntPtr.Zero, 0, out bytesReturned, IntPtr.Zero);
+                if (locked)
+                {
+                    DeviceIoControl(handle, FSCTL_UNLOCK_VOLUME, IntPtr.Zero, 0, IntPtr.Zero, 0, out bytesReturned, IntPtr.Zero);
+                }
+                return dismounted;
+            }
+        }
 
         public static IntPtr AlignPointer(IntPtr rawPointer, int alignment)
         {
@@ -645,9 +691,10 @@ function Invoke-WinUtilISOWriteUSB {
                 "select disk $DiskNumber"
                 "create partition primary offset=1024 size=$part1SizeMB"
                 "create partition primary size=1"
+                "gpt attributes=$($constants.GptPreWriteAttributes)"
                 "exit"
             ) | Set-Content -Path $dpFile2 -Encoding ASCII
-            Write-WinUtilISOLog "Creating Partition 1 ($part1SizeMB MB NTFS) and Partition 2 (1 MiB UEFI:NTFS)..."
+            Write-WinUtilISOLog "Creating Partition 1 ($part1SizeMB MB NTFS) and Partition 2 (1 MiB UEFI:NTFS, locked NO_DRIVE_LETTER)..."
             diskpart /s $dpFile2 | Where-Object { $_ -match '\S' } | ForEach-Object { Write-WinUtilISOLog "  diskpart: $_" }
 
             Start-Sleep -Seconds 3
@@ -656,27 +703,28 @@ function Invoke-WinUtilISOWriteUSB {
             $selectedParts = Select-WinUtilUSBPartitions -Partitions $partitions -ExpectedUefiSizeBytes $constants.UefiNtfsImageSize
             $ntfsPart = $selectedParts.NtfsPartition
             $uefiPart = $selectedParts.UefiPartition
-            $part2Offset = [int64]$uefiPart.Offset
             $part2ActualSize = [int64]$uefiPart.Size
             if ($part2ActualSize -ne $constants.UefiNtfsImageSize) {
                 throw "Partition 2 size mismatch: expected $($constants.UefiNtfsImageSize) bytes, got $part2ActualSize bytes."
             }
 
-            # Hide Partition 2 before writing so Windows never auto-mounts or mutates it
+            # Ensure Partition 2 has no drive letter and stays locked before any data copy or raw write
             if ($uefiPart.DriveLetter) {
                 try {
                     Remove-PartitionAccessPath -DiskNumber $DiskNumber -PartitionNumber $uefiPart.PartitionNumber -AccessPath "$($uefiPart.DriveLetter):" -ErrorAction SilentlyContinue
                 } catch {}
+                $dpHide2 = Join-Path $env:TEMP "winutil_diskpart_hide_$(Get-Random).txt"
+                $tempFiles.Add($dpHide2)
+                @(
+                    "select disk $DiskNumber"
+                    "select partition $($uefiPart.PartitionNumber)"
+                    "gpt attributes=$($constants.GptLockedAttributes)"
+                    "exit"
+                ) | Set-Content -Path $dpHide2 -Encoding ASCII
+                diskpart /s $dpHide2 | Where-Object { $_ -match '\S' } | ForEach-Object { Write-WinUtilISOLog "  diskpart: $_" }
+                Update-Disk -Number $DiskNumber
             }
-            $dpHide2 = Join-Path $env:TEMP "winutil_diskpart_hide_$(Get-Random).txt"
-            $tempFiles.Add($dpHide2)
-            @(
-                "select disk $DiskNumber"
-                "select partition $($uefiPart.PartitionNumber)"
-                "gpt attributes=$($constants.GptPreWriteAttributes)"
-                "exit"
-            ) | Set-Content -Path $dpHide2 -Encoding ASCII
-            diskpart /s $dpHide2 | Where-Object { $_ -match '\S' } | ForEach-Object { Write-WinUtilISOLog "  diskpart: $_" }
+            Write-WinUtilISOLog "Partition $($uefiPart.PartitionNumber) locked with GPT attributes $($constants.GptLockedAttributes) (no drive letter)."
 
             # Phase 3: Format Partition 1 as NTFS (no WIM splitting required!)
             $stage = "NTFS_Formatted"
@@ -707,25 +755,6 @@ function Invoke-WinUtilISOWriteUSB {
                 Start-Sleep -Seconds 2
             }
             if (-not (Test-Path -LiteralPath $usbDrive)) { throw "Drive $usbDrive is not accessible after letter assignment." }
-
-            # Phase 4: Raw-write verified 1 MiB uefi-ntfs.img to Partition 2 & lock attributes
-            $stage = "UEFI_NTFS_Written"
-            Step-WinUtilJob -Status "Writing UEFI:NTFS bootloader..." -Percent 40
-            Write-WinUtilISOLog "Raw-writing verified UEFI:NTFS image to Partition $($uefiPart.PartitionNumber) at offset $part2Offset..."
-            Initialize-WinUtilRawDiskIOType
-            [WinUtil.RawDiskIO]::WriteSectorAligned($DiskNumber, $part2Offset, $uefiNtfsBytes)
-
-            $dpAttr = Join-Path $env:TEMP "winutil_diskpart_attr_$(Get-Random).txt"
-            $tempFiles.Add($dpAttr)
-            @(
-                "select disk $DiskNumber"
-                "select partition $($uefiPart.PartitionNumber)"
-                "gpt attributes=$($constants.GptLockedAttributes)"
-                "exit"
-            ) | Set-Content -Path $dpAttr -Encoding ASCII
-            diskpart /s $dpAttr | Where-Object { $_ -match '\S' } | ForEach-Object { Write-WinUtilISOLog "  diskpart: $_" }
-            Update-Disk -Number $DiskNumber
-            Write-WinUtilISOLog "Partition $($uefiPart.PartitionNumber) locked with GPT attributes $($constants.GptLockedAttributes) (no drive letter)."
 
             # Capacity check before copy
             $usbVolume = Get-Volume -DriveLetter $usbLetter
@@ -813,16 +842,37 @@ function Invoke-WinUtilISOWriteUSB {
                 }
             }
 
-            # Check 5: Partition 2 exact 1 MiB geometry, no drive letter, raw SHA-256 read-back
-            Update-Disk -Number $DiskNumber
+            # Phase 7: Verify Partition 1 first, then raw-write pre-locked Partition 2 without any subsequent rescan
             $verifyPart2 = Get-Partition -DiskNumber $DiskNumber -PartitionNumber $uefiPart.PartitionNumber -ErrorAction Stop
             if ($verifyPart2.Size -ne $constants.UefiNtfsImageSize) {
                 throw "Post-write verification failed: Partition 2 size is $($verifyPart2.Size) bytes (expected $($constants.UefiNtfsImageSize))."
             }
             if ($verifyPart2.DriveLetter) {
-                throw "Post-write verification failed: Partition 2 unexpectedly has drive letter '$($verifyPart2.DriveLetter)'."
+                try {
+                    Remove-PartitionAccessPath -DiskNumber $DiskNumber -PartitionNumber $uefiPart.PartitionNumber -AccessPath "$($verifyPart2.DriveLetter):" -ErrorAction SilentlyContinue
+                } catch {}
+                $verifyPart2 = Get-Partition -DiskNumber $DiskNumber -PartitionNumber $uefiPart.PartitionNumber -ErrorAction Stop
+                if ($verifyPart2.DriveLetter) {
+                    throw "Post-write verification failed: Partition 2 unexpectedly has drive letter '$($verifyPart2.DriveLetter)'."
+                }
             }
-            $readBackBytes = [WinUtil.RawDiskIO]::ReadSectorAligned($DiskNumber, [int64]$verifyPart2.Offset, $constants.UefiNtfsImageSize)
+
+            Initialize-WinUtilRawDiskIOType
+            foreach ($accessPath in @($verifyPart2.AccessPaths)) {
+                if ($accessPath -and ([string]$accessPath) -like '\\?\Volume{*') {
+                    $null = [WinUtil.RawDiskIO]::TryDismountVolume([string]$accessPath)
+                }
+            }
+
+            $stage = "UEFI_NTFS_Written"
+            Step-WinUtilJob -Status "Writing UEFI:NTFS bootloader..." -Percent 95
+            $part2Offset = [int64]$verifyPart2.Offset
+            Write-WinUtilISOLog "Raw-writing verified UEFI:NTFS image to pre-locked Partition $($uefiPart.PartitionNumber) at offset $part2Offset..."
+            [WinUtil.RawDiskIO]::WriteSectorAligned($DiskNumber, $part2Offset, $uefiNtfsBytes)
+
+            # Check 5: Immediate raw SHA-256 read-back without any subsequent rescan
+            $stage = "Post_Write_Verified"
+            $readBackBytes = [WinUtil.RawDiskIO]::ReadSectorAligned($DiskNumber, $part2Offset, $constants.UefiNtfsImageSize)
             $readBackHash = Get-WinUtilByteArraySha256 -Bytes $readBackBytes
             if ($readBackHash -ne $constants.UefiNtfsImageSha256) {
                 throw "Post-write verification failed: Partition 2 SHA-256 mismatch (expected $($constants.UefiNtfsImageSha256), got $readBackHash)."

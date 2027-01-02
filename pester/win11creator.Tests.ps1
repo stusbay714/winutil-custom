@@ -2150,4 +2150,50 @@ Describe "Win11 Creator setup media" {
             { Resolve-WinUtilISOTaskbarAlignmentValue -Alignment 'Top' } | Should -Throw '*Unsupported taskbar alignment*'
         }
     }
+
+    Context "Partition 2 UEFI:NTFS lock-before-write ordering" {
+        It "locks Partition 2 with NO_DRIVE_LETTER immediately at creation and performs no diskpart or Update-Disk rescan after raw write" {
+            $writeUsbText = Get-WinUtilFunctionText -Path $script:isoUsbWorkflowPath -FunctionName "Invoke-WinUtilISOWriteUSB"
+
+            # Initial partitioning script must create Partition 2 and immediately apply gpt attributes
+            $writeUsbText | Should -Match '(?s)"create partition primary size=1"\s*"gpt attributes=\$\(\$constants\.GptPreWriteAttributes\)"'
+
+            $writeIdx = $writeUsbText.IndexOf('WriteSectorAligned')
+            $writeIdx | Should -BeGreaterThan -1
+
+            $lastDiskpartIdx = $writeUsbText.LastIndexOf('diskpart /s')
+            $lastDiskpartIdx | Should -BeGreaterThan -1
+            $lastDiskpartIdx | Should -BeLessThan $writeIdx
+
+            $lastUpdateDiskIdx = $writeUsbText.LastIndexOf('Update-Disk')
+            $lastUpdateDiskIdx | Should -BeGreaterThan -1
+            $lastUpdateDiskIdx | Should -BeLessThan $writeIdx
+
+            $lastRobocopyIdx = $writeUsbText.LastIndexOf('Invoke-WinUtilRobocopy')
+            $lastRobocopyIdx | Should -BeGreaterThan -1
+            $lastRobocopyIdx | Should -BeLessThan $writeIdx
+
+            $flushCacheIdx = $writeUsbText.IndexOf('Write-VolumeCache')
+            $flushCacheIdx | Should -BeGreaterThan -1
+            $flushCacheIdx | Should -BeLessThan $writeIdx
+
+            $readBackIdx = $writeUsbText.IndexOf('ReadSectorAligned')
+            $readBackIdx | Should -BeGreaterThan $writeIdx
+
+            $shaCheckIdx = $writeUsbText.IndexOf('$readBackHash -ne $constants.UefiNtfsImageSha256')
+            $shaCheckIdx | Should -BeGreaterThan $readBackIdx
+        }
+
+        It "enforces FlushFileBuffers on raw write and handles TryDismountVolume safely on empty or missing volumes" {
+            . $script:isoUsbWorkflowPath
+            Initialize-WinUtilRawDiskIOType
+
+            $usbText = Get-Content -LiteralPath $script:isoUsbWorkflowPath -Raw
+            $usbText | Should -Match ([regex]::Escape('FlushFileBuffers(handle)'))
+            $usbText | Should -Match ([regex]::Escape('TryDismountVolume'))
+
+            [WinUtil.RawDiskIO]::TryDismountVolume('') | Should -BeFalse
+            [WinUtil.RawDiskIO]::TryDismountVolume('\\?\Volume{00000000-0000-0000-0000-000000000000}\') | Should -BeFalse
+        }
+    }
 }
